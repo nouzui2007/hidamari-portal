@@ -104,6 +104,55 @@ select tests.login('accountant'); set role authenticated;
 select tests.lives('未確定なら前の年度を作れる', 'select accounting.create_fiscal_year(2024)');
 reset role;
 
+-- 科目の組み合わせ
+select tests.login('accountant'); set role authenticated;
+select tests.throws('現金預金かつ消込対象は不可', $$select accounting.create_account('架空口座','asset',true,true)$$, '23514');
+select tests.throws('変更で現金預金かつ消込対象は不可', $$select accounting.update_account(id,name,'asset',true,true,false)
+  from accounting.accounts where name = 'テスト科目2'$$, '23514');
+select tests.throws('正味財産の科目は追加不可', $$select accounting.create_account('架空基金','net_asset')$$, '23514');
+select tests.throws('正味財産への変更は不可', $$select accounting.update_account(id,name,'net_asset',false,false,false)
+  from accounting.accounts where name = 'テスト科目2'$$, '23514');
+
+-- 名称の前後の空白、タブ、改行
+select tests.lives('作成時に前後を除く', q) from unnest(array[
+  $$select accounting.create_account(E'\u3000 整形科目\t\r\n','expense')$$,
+  $$select accounting.create_activity(E'\u3000 整形活動\t\r\n')$$,
+  $$select accounting.create_grant(E'\u3000 整形助成\t\r\n')$$,
+  $$select accounting.create_member(E'\u3000 整形会員\t\r\n')$$,
+  $$select accounting.create_partner(E'\u3000 整形先\t\r\n','business',array[E'\u3000別名A ',null,'',E' \u3000\t','別名B'])$$]) q;
+select tests.eq('整形された名称', $$select count(*) from (
+  select name from accounting.accounts union all select name from accounting.activities
+  union all select name from accounting.grants union all select name from accounting.members
+  union all select name from accounting.partners) x
+  where name in ('整形科目','整形活動','整形助成','整形会員','整形先')$$, 5);
+select tests.eq('別名のNULLと空を除く', $$select count(*) from accounting.partners
+  where name = '整形先' and aliases = array['別名A','別名B']$$, 1);
+select tests.lives('変更時も整形する', q) from unnest(array[
+  $$select accounting.update_account(id,E'整形科目2\u3000',category,false,false,false) from accounting.accounts where name='整形科目'$$,
+  $$select accounting.update_activity(id,E'整形活動2\u3000',false) from accounting.activities where name='整形活動'$$,
+  $$select accounting.update_grant(id,E'整形助成2\u3000') from accounting.grants where name='整形助成'$$,
+  $$select accounting.update_member(id,E'整形会員2\u3000') from accounting.members where name='整形会員'$$,
+  $$select accounting.update_partner(id,E'整形先2\u3000','business',null,null,null) from accounting.partners where name='整形先'$$]) q;
+select tests.eq('変更後も整形された名称', $$select count(*) from (
+  select name from accounting.accounts union all select name from accounting.activities
+  union all select name from accounting.grants union all select name from accounting.members
+  union all select name from accounting.partners) x
+  where name in ('整形科目2','整形活動2','整形助成2','整形会員2','整形先2')$$, 5);
+select tests.eq('別名の指定なしは空配列', $$select count(*) from accounting.partners where name='整形先2' and aliases='{}'$$, 1);
+select tests.throws('全角空白だけの名称は不可', $$select accounting.create_member(E'\u3000\t')$$, '23514');
+
+-- 同名
+select tests.throws('空白違いの同名科目は不可', $$select accounting.create_account(E'現金\u3000','asset')$$, '23505');
+select tests.throws('活動の同名は不可', $$select accounting.create_activity('整形活動2 ')$$, '23505');
+select tests.throws('助成金の同名は不可', $$select accounting.create_grant(E'\u3000整形助成2')$$, '23505');
+reset role;
+
+-- テーブルの制約(関数を通さない書き込み)
+select tests.throws('check: ' || t, format('update %s set %I = E''x\u3000''', t, c), '23514')
+from (values ('public.profiles','display_name'), ('accounting.accounts','name'),
+  ('accounting.members','name'), ('accounting.partners','name'),
+  ('accounting.activities','name'), ('accounting.grants','name')) v(t, c);
+
 -- 会計以外はマスタを書けない
 do $$
 declare

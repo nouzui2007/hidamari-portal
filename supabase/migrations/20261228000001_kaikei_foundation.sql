@@ -13,7 +13,7 @@ create schema if not exists private; -- 内部関数。APIに公開しない
 
 create table public.profiles (
   id uuid primary key references auth.users (id),
-  display_name text not null check (btrim(display_name) <> ''),
+  display_name text not null check (display_name <> '' and display_name = btrim(display_name, E' \t\r\n\u3000')),
   active boolean not null default true,
   is_admin boolean not null default false,
   must_change_password boolean not null default true
@@ -28,24 +28,26 @@ create table accounting.member_roles (
 create table accounting.accounts (
   id bigint generated always as identity primary key,
   code text unique, -- 仕訳の規則が参照する初期科目だけが持つ
-  name text not null unique check (btrim(name) <> ''),
+  name text not null unique check (name <> '' and name = btrim(name, E' \t\r\n\u3000')),
   category text not null
     check (category in ('asset', 'liability', 'net_asset', 'revenue', 'expense')),
   is_cash boolean not null default false,
   is_reconcilable boolean not null default false,
   is_disabled boolean not null default false,
   check (not is_cash or category = 'asset'),
-  check (not is_reconcilable or category in ('asset', 'liability'))
+  check (not is_reconcilable or category in ('asset', 'liability')),
+  check (not (is_cash and is_reconcilable)),
+  check (category <> 'net_asset' or code is not null) -- 正味財産は初期科目だけ
 );
 
 create table accounting.members (
   id bigint generated always as identity primary key,
-  name text not null check (btrim(name) <> '')
+  name text not null check (name <> '' and name = btrim(name, E' \t\r\n\u3000'))
 );
 
 create table accounting.partners (
   id bigint generated always as identity primary key,
-  name text not null check (btrim(name) <> ''),
+  name text not null check (name <> '' and name = btrim(name, E' \t\r\n\u3000')),
   kind text not null check (kind in ('business', 'individual')),
   aliases text[] not null default '{}',
   member_id bigint references accounting.members (id),
@@ -59,13 +61,13 @@ create unique index partners_profile_id_key on accounting.partners (profile_id)
 
 create table accounting.activities (
   id bigint generated always as identity primary key,
-  name text not null check (btrim(name) <> ''),
+  name text not null unique check (name <> '' and name = btrim(name, E' \t\r\n\u3000')),
   is_disabled boolean not null default false
 );
 
 create table accounting.grants (
   id bigint generated always as identity primary key,
-  name text not null check (btrim(name) <> '')
+  name text not null unique check (name <> '' and name = btrim(name, E' \t\r\n\u3000'))
 );
 
 create table accounting.fiscal_years (
@@ -91,6 +93,22 @@ create table accounting.audit_log (
   old_value jsonb,
   new_value jsonb
 );
+
+-- ---------------------------------------------------------------- 入力の整形
+
+-- 前後の半角・全角空白、タブ、改行を除く
+create function private.clean_name(p_name text) returns text
+language sql immutable set search_path = ''
+as $$ select btrim(p_name, E' \t\r\n\u3000') $$;
+
+-- 別名を整形し、NULLと空文字を除く(順序は保つ)
+create function private.clean_aliases(p_aliases text[]) returns text[]
+language sql immutable set search_path = ''
+as $$
+  select coalesce(array_agg(private.clean_name(a.alias) order by a.n), '{}')
+  from unnest(p_aliases) with ordinality as a(alias, n)
+  where private.clean_name(a.alias) <> ''
+$$;
 
 -- ---------------------------------------------------------------- 権限判定
 
@@ -222,7 +240,7 @@ declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
   insert into accounting.accounts (name, category, is_cash, is_reconcilable)
-  values (p_name, p_category, p_is_cash, p_is_reconcilable)
+  values (private.clean_name(p_name), p_category, p_is_cash, p_is_reconcilable)
   returning id into v_id;
   return v_id;
 end $$;
@@ -256,7 +274,7 @@ begin
     raise exception 'この科目は使用停止できません' using errcode = '23514';
   end if;
   update accounting.accounts
-     set name = p_name, category = p_category, is_cash = p_is_cash,
+     set name = private.clean_name(p_name), category = p_category, is_cash = p_is_cash,
          is_reconcilable = p_is_reconcilable, is_disabled = p_is_disabled
    where id = p_id;
 end $$;
@@ -271,7 +289,7 @@ declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
   insert into accounting.partners (name, kind, aliases, member_id, profile_id)
-  values (p_name, p_kind, p_aliases, p_member_id, p_profile_id)
+  values (private.clean_name(p_name), p_kind, private.clean_aliases(p_aliases), p_member_id, p_profile_id)
   returning id into v_id;
   return v_id;
 end $$;
@@ -285,7 +303,7 @@ as $$
 begin
   perform private.require_role(array['accountant']);
   update accounting.partners
-     set name = p_name, kind = p_kind, aliases = p_aliases,
+     set name = private.clean_name(p_name), kind = p_kind, aliases = private.clean_aliases(p_aliases),
          member_id = p_member_id, profile_id = p_profile_id
    where id = p_id;
   if not found then
@@ -299,7 +317,7 @@ as $$
 declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
-  insert into accounting.activities (name) values (p_name) returning id into v_id;
+  insert into accounting.activities (name) values (private.clean_name(p_name)) returning id into v_id;
   return v_id;
 end $$;
 
@@ -309,7 +327,7 @@ language plpgsql security definer set search_path = ''
 as $$
 begin
   perform private.require_role(array['accountant']);
-  update accounting.activities set name = p_name, is_disabled = p_is_disabled where id = p_id;
+  update accounting.activities set name = private.clean_name(p_name), is_disabled = p_is_disabled where id = p_id;
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
@@ -321,7 +339,7 @@ as $$
 declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
-  insert into accounting.grants (name) values (p_name) returning id into v_id;
+  insert into accounting.grants (name) values (private.clean_name(p_name)) returning id into v_id;
   return v_id;
 end $$;
 
@@ -330,7 +348,7 @@ language plpgsql security definer set search_path = ''
 as $$
 begin
   perform private.require_role(array['accountant']);
-  update accounting.grants set name = p_name where id = p_id;
+  update accounting.grants set name = private.clean_name(p_name) where id = p_id;
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
@@ -342,7 +360,7 @@ as $$
 declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
-  insert into accounting.members (name) values (p_name) returning id into v_id;
+  insert into accounting.members (name) values (private.clean_name(p_name)) returning id into v_id;
   return v_id;
 end $$;
 
@@ -351,7 +369,7 @@ language plpgsql security definer set search_path = ''
 as $$
 begin
   perform private.require_role(array['accountant']);
-  update accounting.members set name = p_name where id = p_id;
+  update accounting.members set name = private.clean_name(p_name) where id = p_id;
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
