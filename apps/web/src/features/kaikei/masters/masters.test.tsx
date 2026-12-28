@@ -1,0 +1,561 @@
+// マスタ管理の画面。すべて架空のデータ。偽のDBは行を保持し、追加・変更を読み直せる
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, describe, expect, it } from 'vitest';
+import { App } from '../../../App';
+import { fakeSupabase, json, type Call, type FakeOptions } from '../../../test/fakeSupabase';
+import { todayInJapan } from '../date';
+
+afterEach(cleanup);
+
+type Row = Record<string, any>;
+
+interface Store {
+  accounts: Row[];
+  activities: Row[];
+  grants: Row[];
+  partners: Row[];
+  fiscal_years: Row[];
+  users: Row[];
+  nextId: number;
+}
+
+function seed(): Store {
+  return {
+    accounts: [
+      { id: 1, code: 'cash', name: '現金', category: 'asset', is_cash: true, is_reconcilable: false, is_disabled: false },
+      { id: 2, code: 'bank_1', name: '普通預金(口座1)', category: 'asset', is_cash: true, is_reconcilable: false, is_disabled: false },
+      { id: 3, code: 'accounts_receivable', name: '売掛金', category: 'asset', is_cash: false, is_reconcilable: true, is_disabled: false },
+      { id: 4, code: 'accounts_payable', name: '未払金', category: 'liability', is_cash: false, is_reconcilable: true, is_disabled: false },
+      { id: 5, code: 'net_assets_brought_forward', name: '繰越正味財産', category: 'net_asset', is_cash: false, is_reconcilable: false, is_disabled: false },
+      { id: 6, code: 'sales', name: '売上高', category: 'revenue', is_cash: false, is_reconcilable: false, is_disabled: false },
+      { id: 9, code: 'supplies', name: '消耗品費', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
+      { id: 10, code: null, name: '架空の費目', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
+    ],
+    activities: [
+      { id: 201, name: '架空講座', is_disabled: false },
+      { id: 202, name: '旧講座', is_disabled: true },
+    ],
+    grants: [{ id: 301, name: '架空助成金' }],
+    partners: [
+      { id: 101, name: '架空商店', kind: 'business', aliases: ['カクウ商店'], member_id: null, profile_id: null },
+      { id: 102, name: 'テスト太郎', kind: 'individual', aliases: [], member_id: null, profile_id: null },
+      { id: 103, name: '架空花子', kind: 'individual', aliases: ['ハナコ'], member_id: 7, profile_id: 'user-2' },
+    ],
+    fiscal_years: [
+      { id: 401, year: 2024, start_date: '2024-03-01', end_date: '2025-02-28', status: 'closed' },
+      { id: 402, year: 2025, start_date: '2025-03-01', end_date: '2026-02-28', status: 'open' },
+    ],
+    users: [
+      { id: 'user-1', display_name: 'テスト会計' },
+      { id: 'user-2', display_name: '架空花子' },
+    ],
+    nextId: 1000,
+  };
+}
+
+const err = (code: string, message: string, status = 400) => json({ code, message, details: null, hint: null }, status);
+
+/** 偽のDBの読み書き。知らない関数は既定の応答(404)に任せる */
+function route(store: Store, call: Call): Response | undefined {
+  const name = call.path.replace('/rest/v1/', '');
+  const body = call.body ?? {};
+  const tables = ['accounts', 'activities', 'grants', 'partners', 'fiscal_years'] as const;
+
+  if (call.method === 'GET' && (tables as readonly string[]).includes(name)) {
+    if (call.params.get('offset') !== '0') return json([]);
+    let rows = store[name as (typeof tables)[number]].map((r) => ({ ...r }));
+    if (call.params.get('is_disabled') === 'eq.false') rows = rows.filter((r) => !r.is_disabled);
+    return json(rows);
+  }
+  if (name === 'rpc/list_user_names') return json(call.params.get('offset') === '0' ? store.users : []);
+
+  const findName = (rows: Row[], value: string, self?: number) =>
+    rows.some((r) => r.name === value && r.id !== self);
+  const trimmed = (v: string) => v.trim();
+  const newId = () => store.nextId++;
+
+  switch (name) {
+    case 'rpc/create_account': {
+      const n = trimmed(body.p_name);
+      if (findName(store.accounts, n)) return err('23505', 'duplicate key value violates unique constraint "accounts_name_key"', 409);
+      store.accounts.push({ id: newId(), code: null, name: n, category: body.p_category, is_cash: body.p_is_cash, is_reconcilable: body.p_is_reconcilable, is_disabled: false });
+      return json(1);
+    }
+    case 'rpc/update_account': {
+      if (findName(store.accounts, trimmed(body.p_name), body.p_id))
+        return err('23505', 'duplicate key value violates unique constraint "accounts_name_key"', 409);
+      const a = store.accounts.find((r) => r.id === body.p_id)!;
+      Object.assign(a, { name: trimmed(body.p_name), category: body.p_category, is_cash: body.p_is_cash, is_reconcilable: body.p_is_reconcilable, is_disabled: body.p_is_disabled });
+      return new Response(null, { status: 204 });
+    }
+    case 'rpc/create_activity': {
+      const n = trimmed(body.p_name);
+      if (findName(store.activities, n)) return err('23505', 'duplicate key value violates unique constraint "activities_name_key"', 409);
+      store.activities.push({ id: newId(), name: n, is_disabled: false });
+      return json(1);
+    }
+    case 'rpc/update_activity': {
+      if (findName(store.activities, trimmed(body.p_name), body.p_id))
+        return err('23505', 'duplicate key value violates unique constraint "activities_name_key"', 409);
+      const a = store.activities.find((r) => r.id === body.p_id)!;
+      Object.assign(a, { name: trimmed(body.p_name), is_disabled: body.p_is_disabled });
+      return new Response(null, { status: 204 });
+    }
+    case 'rpc/create_grant': {
+      const n = trimmed(body.p_name);
+      if (findName(store.grants, n)) return err('23505', 'duplicate key value violates unique constraint "grants_name_key"', 409);
+      store.grants.push({ id: newId(), name: n });
+      return json(1);
+    }
+    case 'rpc/update_grant': {
+      if (findName(store.grants, trimmed(body.p_name), body.p_id))
+        return err('23505', 'duplicate key value violates unique constraint "grants_name_key"', 409);
+      store.grants.find((r) => r.id === body.p_id)!.name = trimmed(body.p_name);
+      return new Response(null, { status: 204 });
+    }
+    case 'rpc/create_partner':
+      store.partners.push({
+        id: newId(),
+        name: trimmed(body.p_name),
+        kind: body.p_kind,
+        aliases: body.p_aliases,
+        member_id: body.p_member_id,
+        profile_id: body.p_profile_id,
+      });
+      return json(1);
+    case 'rpc/update_partner': {
+      const p = store.partners.find((r) => r.id === body.p_id)!;
+      Object.assign(p, { name: trimmed(body.p_name), kind: body.p_kind, aliases: body.p_aliases, member_id: body.p_member_id, profile_id: body.p_profile_id });
+      return new Response(null, { status: 204 });
+    }
+    case 'rpc/create_fiscal_year': {
+      const year = body.p_year as number;
+      store.fiscal_years.push({ id: newId(), year, start_date: `${year}-03-01`, end_date: `${year + 1}-02-28`, status: 'open' });
+      return json(1);
+    }
+    default:
+      return undefined;
+  }
+}
+
+function setup(extra: Partial<FakeOptions> = {}) {
+  const store = seed();
+  const fake = fakeSupabase({ ...extra, handle: (call) => extra.handle?.(call) ?? route(store, call) });
+  return { ...fake, store };
+}
+
+async function signIn(options: Partial<FakeOptions> = {}) {
+  const fake = setup(options);
+  const user = userEvent.setup();
+  render(<App client={fake.client} />);
+  await user.type(await screen.findByLabelText('メールアドレス'), 'test@example.com');
+  await user.type(screen.getByLabelText('パスワード'), 'fake-password');
+  await user.click(screen.getByRole('button', { name: 'ログイン' }));
+  await screen.findByRole('heading', { name: '取引の登録' });
+  return { ...fake, user };
+}
+
+type User = ReturnType<typeof userEvent.setup>;
+
+async function openMasters(user: User) {
+  await user.click(screen.getByRole('button', { name: 'マスタ管理' }));
+  return screen.findByRole('heading', { name: 'マスタ管理' });
+}
+
+async function openSection(user: User, label: string) {
+  await openMasters(user);
+  await user.click(screen.getByRole('button', { name: label }));
+}
+
+/** マスタの表の中だけを見る。取引の登録の選択肢と名前が重なるため */
+const table = () => screen.getByRole('table');
+const rowOf = (text: string) => within(table()).getByText(text).closest('tr') as HTMLElement;
+const calls = (fake: { calls: Call[] }, path: string) => fake.calls.filter((c) => c.path === path);
+const bodyOf = (fake: { calls: Call[] }, path: string) => calls(fake, path).at(-1)!.body;
+
+describe('画面の切替', () => {
+  it('マスタ管理から取引の登録に戻ると、入力途中の内容が残る', async () => {
+    const { user } = await signIn();
+    await user.selectOptions(screen.getByLabelText('決済口座'), '現金');
+    await user.type(screen.getByLabelText('金額(円)'), '1200');
+    await openSection(user, '活動');
+    await screen.findByRole('heading', { name: 'マスタ管理' });
+    await user.click(screen.getByRole('button', { name: '取引の登録' }));
+    expect((screen.getByLabelText('金額(円)') as HTMLInputElement).value).toBe('1200');
+    expect((screen.getByLabelText('決済口座') as HTMLSelectElement).value).toBe('1');
+  });
+
+  it('活動を追加すると、取引の登録の科目・活動の選択肢に出る', async () => {
+    const { user, store } = await signIn();
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '  新講座  ');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動を追加しました。')).toBeTruthy();
+    expect(store.activities.some((a) => a.name === '新講座')).toBe(true);
+    expect(rowOf('新講座')).toBeTruthy();
+
+    await user.click(screen.getByRole('button', { name: '取引の登録' }));
+    expect(within(screen.getByLabelText('活動')).getByRole('option', { name: '新講座' })).toBeTruthy();
+  });
+
+  it('無効な活動は取引の登録の選択肢に出ず、マスタには一覧で見える', async () => {
+    const { user } = await signIn();
+    await openSection(user, '活動');
+    expect(await screen.findByText('旧講座')).toBeTruthy();
+    expect(rowOf('旧講座').textContent).toContain('使用停止');
+    await user.click(screen.getByRole('button', { name: '取引の登録' }));
+    expect(within(screen.getByLabelText('活動')).queryByRole('option', { name: '旧講座' })).toBeNull();
+  });
+});
+
+describe('勘定科目', () => {
+  it('初期科目は区分と現金預金・消込対象を変えられず、停止の操作も出ない', async () => {
+    const { user, calls: all } = await signIn();
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '現金を変更' }));
+    expect((screen.getByLabelText('区分') as HTMLSelectElement).disabled).toBe(true);
+    expect((screen.getByLabelText('現金預金') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText('消込対象(取引先が必須)') as HTMLInputElement).disabled).toBe(true);
+    expect(screen.queryByLabelText('使用停止')).toBeNull();
+    expect(screen.getByText('この科目は使用停止できません。')).toBeTruthy();
+    expect(all.length).toBeGreaterThan(0);
+  });
+
+  it('初期科目でも、停止できる科目は停止を選べる。区分は変えられないまま', async () => {
+    const { user, store, calls: all } = await signIn();
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '消耗品費を変更' }));
+    expect((screen.getByLabelText('区分') as HTMLSelectElement).disabled).toBe(true);
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を変更しました。')).toBeTruthy();
+    expect(bodyOf({ calls: all }, '/rest/v1/rpc/update_account')).toMatchObject({
+      p_id: 9,
+      p_category: 'expense',
+      p_is_cash: false,
+      p_is_reconcilable: false,
+      p_is_disabled: true,
+    });
+    expect(store.accounts.find((a) => a.id === 9)!.is_disabled).toBe(true);
+  });
+
+  it('追加の科目に自分の架空の費目を変えると、停止の操作も出る', async () => {
+    const { user, store } = await signIn();
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '架空の費目を変更' }));
+    expect((screen.getByLabelText('区分') as HTMLSelectElement).disabled).toBe(false);
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を変更しました。')).toBeTruthy();
+    expect(store.accounts.find((a) => a.id === 10)!.is_disabled).toBe(true);
+  });
+
+  it('追加では区分を資産・負債・収益・費用から選び、正味財産は選べない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '勘定科目を追加' }));
+    const options = within(screen.getByLabelText('区分')).getAllByRole('option').map((o) => o.textContent);
+    expect(options).toEqual(['資産', '負債', '収益', '費用']);
+
+    await user.type(screen.getByLabelText('名称'), '架空の預り金');
+    await user.selectOptions(screen.getByLabelText('区分'), '負債');
+    // 負債に現金預金の指定はない。消込対象は負債でも選べる
+    expect((screen.getByLabelText('現金預金') as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText('消込対象(取引先が必須)') as HTMLInputElement).disabled).toBe(false);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を追加しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/create_account')).toEqual({
+      p_name: '架空の預り金',
+      p_category: 'liability',
+      p_is_cash: false,
+      p_is_reconcilable: false,
+    });
+  });
+
+  it('資産で現金預金にすると、消込対象は選べなくなる', async () => {
+    const { user } = await signIn();
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '勘定科目を追加' }));
+    await user.click(screen.getByLabelText('現金預金'));
+    expect((screen.getByLabelText('消込対象(取引先が必須)') as HTMLInputElement).disabled).toBe(true);
+    await user.click(screen.getByLabelText('現金預金'));
+    expect((screen.getByLabelText('消込対象(取引先が必須)') as HTMLInputElement).disabled).toBe(false);
+  });
+
+  it('名称が重複すると、同じ名称がすでにあります と出し、変更の入力は残す', async () => {
+    const { user } = await signIn();
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '勘定科目を追加' }));
+    await user.type(screen.getByLabelText('名称'), '消耗品費');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('同じ名称がすでにあります')).toBeTruthy();
+    expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('消耗品費');
+  });
+});
+
+describe('会計年度', () => {
+  it('未作成なら2024年度から作る', async () => {
+    const { user, store, calls: all } = await signIn({ handle: undefined });
+    store.fiscal_years.length = 0;
+    await openSection(user, '会計年度');
+    await user.click(await screen.findByRole('button', { name: '2024年度を作成' }));
+    expect(await screen.findByText('2024年度を作成しました。')).toBeTruthy();
+    expect(bodyOf({ calls: all }, '/rest/v1/rpc/create_fiscal_year')).toEqual({ p_year: 2024 });
+  });
+
+  it('既存の最後の年度の翌年だけを作れる', async () => {
+    const { user, calls: all } = await signIn();
+    await openSection(user, '会計年度');
+    expect(await screen.findByRole('button', { name: '2026年度を作成' })).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '2026年度を作成' }));
+    await screen.findByText('2026年度を作成しました。');
+    expect(bodyOf({ calls: all }, '/rest/v1/rpc/create_fiscal_year')).toEqual({ p_year: 2026 });
+    expect(screen.getByText('2026年度')).toBeTruthy();
+  });
+
+  it('日本時間の翌年度までしか作れない', async () => {
+    const latest = Number(todayInJapan().slice(0, 4)) + 1;
+    const { user, store } = await signIn();
+    store.fiscal_years.length = 0;
+    for (let y = 2024; y <= latest; y++)
+      store.fiscal_years.push({ id: y, year: y, start_date: `${y}-03-01`, end_date: `${y + 1}-02-28`, status: 'open' });
+    await openSection(user, '会計年度');
+    expect(await screen.findByText('作成できるのは翌年度までです。')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /年度を作成/ })).toBeNull();
+  });
+});
+
+describe('取引先', () => {
+  it('個人は利用者と紐付けて追加でき、別名は複数入れられる', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空次郎');
+    await user.click(screen.getByRole('radio', { name: '個人' }));
+    await user.click(screen.getByRole('button', { name: '別名を追加' }));
+    await user.type(screen.getByLabelText('別名1'), 'ジロウ');
+    await user.click(screen.getByRole('button', { name: '別名を追加' }));
+    await user.type(screen.getByLabelText('別名2'), ' 次郎 ');
+    await user.selectOptions(screen.getByLabelText('利用者との紐付け(任意)'), 'テスト会計');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('取引先を追加しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/create_partner')).toEqual({
+      p_name: '架空次郎',
+      p_kind: 'individual',
+      p_aliases: ['ジロウ', '次郎'],
+      p_member_id: null,
+      p_profile_id: 'user-1',
+    });
+  });
+
+  it('ほかの取引先に紐付いている利用者は選べない', async () => {
+    const { user } = await signIn();
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.click(screen.getByRole('radio', { name: '個人' }));
+    const select = screen.getByLabelText('利用者との紐付け(任意)');
+    expect(within(select).queryByRole('option', { name: '架空花子' })).toBeNull();
+    expect(within(select).getByRole('option', { name: 'テスト会計' })).toBeTruthy();
+  });
+
+  it('名称・別名で絞り込める', async () => {
+    const { user } = await signIn();
+    await openSection(user, '取引先');
+    await within(table()).findByText('架空商店');
+    const filter = screen.getByLabelText('名称・別名で絞り込み');
+    await user.type(filter, 'カクウ');
+    expect(within(table()).getByText('架空商店')).toBeTruthy();
+    expect(within(table()).queryByText('テスト太郎')).toBeNull();
+    await user.clear(filter);
+    await user.type(filter, 'ハナコ');
+    expect(within(table()).getByText('架空花子')).toBeTruthy();
+    expect(within(table()).queryByText('架空商店')).toBeNull();
+  });
+
+  it('個人の変更で会員の紐付けを消さない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '架空花子を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '架空花子(更新)');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('取引先を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_partner')).toMatchObject({
+      p_id: 103,
+      p_name: '架空花子(更新)',
+      p_kind: 'individual',
+      p_member_id: 7,
+      p_profile_id: 'user-2',
+    });
+  });
+
+  it('個人から事業者に変えるには、紐付けが外れることの確認が要る', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '架空花子を変更' }));
+    await user.click(screen.getByRole('radio', { name: '事業者' }));
+    expect(screen.getByText(/事業者に変えると、利用者「架空花子」と会員との紐付けが外れます。/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('紐付けが外れることを確認してください。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/update_partner')).toHaveLength(0);
+
+    await user.click(screen.getByRole('checkbox', { name: '紐付けが外れることを確認しました' }));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('取引先を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_partner')).toMatchObject({
+      p_kind: 'business',
+      p_member_id: null,
+      p_profile_id: null,
+    });
+  });
+
+  it('同じ利用者の二重の紐付けは、紐付け済みの案内を出す', async () => {
+    const { user } = await signIn({
+      handle: (call) =>
+        call.path === '/rest/v1/rpc/create_partner'
+          ? err('23505', 'duplicate key value violates unique constraint "partners_profile_id_key"', 409)
+          : undefined,
+    });
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空三郎');
+    await user.click(screen.getByRole('radio', { name: '個人' }));
+    await user.selectOptions(screen.getByLabelText('利用者との紐付け(任意)'), 'テスト会計');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('この利用者は、ほかの取引先にすでに紐付いています。')).toBeTruthy();
+  });
+});
+
+describe('活動・助成金', () => {
+  it('活動の名称を変え、使用を止められる。重複は同じ名称の案内', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '架空講座を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '旧講座');
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('同じ名称がすでにあります')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/update_activity')).toHaveLength(1);
+
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '新しい講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_activity')).toEqual({ p_id: 201, p_name: '新しい講座', p_is_disabled: true });
+    expect(rowOf('新しい講座').textContent).toContain('使用停止');
+  });
+
+  it('助成金を追加し、名称を変える', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '助成金');
+    await user.click(await screen.findByRole('button', { name: '助成金を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空の新助成金');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('助成金を追加しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/create_grant')).toEqual({ p_name: '架空の新助成金' });
+
+    await user.click(screen.getByRole('button', { name: '架空助成金の名称を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '  架空助成金B ');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('助成金の名称を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_grant')).toEqual({ p_id: 301, p_name: '架空助成金B' });
+  });
+
+  it('名称の空欄は送らない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '   ');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('名称を入力してください。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/create_activity')).toHaveLength(0);
+  });
+});
+
+describe('送信・エラー', () => {
+  it('送信中はもう一度押しても二重に送らない', async () => {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const { user, ...fake } = await signIn({
+      handle: (call) => {
+        if (call.path !== '/rest/v1/rpc/create_activity') return undefined;
+        return new Response(
+          new ReadableStream({
+            async start(controller) {
+              await held;
+              controller.enqueue(new TextEncoder().encode('1'));
+              controller.close();
+            },
+          }),
+          { headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    });
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空の講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('保存中…');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(calls(fake, '/rest/v1/rpc/create_activity')).toHaveLength(1);
+    release();
+    expect(await screen.findByText('活動を追加しました。')).toBeTruthy();
+  });
+
+  it('権限がないと、案内を出して入力を残す', async () => {
+    const { user } = await signIn({
+      handle: (call) => (call.path === '/rest/v1/rpc/create_fiscal_year' ? err('42501', 'この操作の権限がありません', 403) : undefined),
+    });
+    await openSection(user, '会計年度');
+    await user.click(await screen.findByRole('button', { name: '2026年度を作成' }));
+    expect(await screen.findByText('この操作の権限がありません。ログインし直してください。')).toBeTruthy();
+  });
+
+  it('通信に失敗したら、反映されたかを分からないと出し、一覧を読み直す', async () => {
+    const { user, ...fake } = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_partner') throw new TypeError('Failed to fetch');
+        return undefined;
+      },
+    });
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空四郎');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/反映されたかどうか分かりません/)).toBeTruthy();
+    await waitFor(() => expect(calls(fake, '/rest/v1/partners').length).toBeGreaterThan(1));
+    expect(screen.getByLabelText('名称')).toBeTruthy();
+  });
+
+  it('一覧の読み込みに失敗したら、読み直せる', async () => {
+    let fail = true;
+    const { user } = await signIn({
+      handle: (call) => (call.path === '/rest/v1/grants' && fail ? err('42501', 'x', 403) : undefined),
+    });
+    await openSection(user, '助成金');
+    expect(await screen.findByText(/ログインし直してください/)).toBeTruthy();
+    fail = false;
+    await user.click(screen.getByRole('button', { name: 'もう一度読み込む' }));
+    expect(await screen.findByText('架空助成金')).toBeTruthy();
+  });
+
+  it('マスタの問い合わせは、すべて時間切れを指定する', async () => {
+    const { user, calls: all } = await signIn();
+    await openSection(user, '取引先');
+    await within(table()).findByText('架空商店');
+    const rest = all.filter((c) => c.path.startsWith('/rest/'));
+    expect(rest.length).toBeGreaterThan(0);
+    expect(rest.filter((c) => !c.signal).map((c) => c.path)).toEqual([]);
+  });
+});
