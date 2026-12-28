@@ -55,6 +55,17 @@ select tests.throws('code科目: 使用停止不可', $$select accounting.update
   from accounting.accounts where code = 'bank_1'$$, '23514');
 select tests.throws('code科目: nullでも変更不可', $$select accounting.update_account(id,name,category,is_cash,is_reconcilable,null)
   from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.throws('使用停止不可: ' || c, format($$select accounting.update_account(id,name,category,is_cash,is_reconcilable,true)
+  from accounting.accounts where code = %L$$, c), '23514')
+from unnest(array['cash','bank_1','bank_2','accounts_receivable','other_receivable',
+                  'accounts_payable','net_assets_brought_forward']) c;
+select tests.lives('ほかのcode科目: 使用停止と再開', format($$select accounting.update_account(id,name,category,is_cash,is_reconcilable,%L)
+  from accounting.accounts where code = 'vehicle'$$, d)) from unnest(array[true, false]) d;
+select tests.eq('再開後は有効', $$select count(*) from accounting.accounts where code = 'vehicle' and not is_disabled$$, 1);
+select tests.throws('ほかのcode科目: 区分は変更不可', $$select accounting.update_account(id,name,'asset',is_cash,is_reconcilable,is_disabled)
+  from accounting.accounts where code = 'vehicle'$$, '23514');
+select tests.throws('ほかのcode科目: 消込対象は変更不可', $$select accounting.update_account(id,name,category,is_cash,true,is_disabled)
+  from accounting.accounts where code = 'prepaid_expense'$$, '23514');
 select tests.eq('初期科目はすべてcodeを持つ', 'select count(*) from accounting.accounts where code is not null', 46);
 select tests.eq('追加した科目はcodeなし', $$select count(*) from accounting.accounts where name = 'テスト科目2' and code is null$$, 1);
 

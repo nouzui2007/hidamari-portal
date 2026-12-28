@@ -225,7 +225,8 @@ begin
   return v_id;
 end $$;
 
--- code のある科目は、名称だけ変更できる
+-- code のある科目は区分・現金預金・消込対象を変更できない。
+-- 自動仕訳と帳票が参照する科目は使用停止もできない。
 create function accounting.update_account(
   p_id bigint, p_name text, p_category text,
   p_is_cash boolean, p_is_reconcilable boolean, p_is_disabled boolean
@@ -243,9 +244,14 @@ begin
     p_category is distinct from v_old.category
     or p_is_cash is distinct from v_old.is_cash
     or p_is_reconcilable is distinct from v_old.is_reconcilable
-    or p_is_disabled is distinct from v_old.is_disabled
   ) then
-    raise exception 'この科目は名称だけ変更できます' using errcode = '23514';
+    raise exception 'この科目の区分・現金預金・消込対象は変更できません' using errcode = '23514';
+  end if;
+  if p_is_disabled is distinct from false and v_old.code in (
+    'cash', 'bank_1', 'bank_2', 'accounts_receivable', 'other_receivable',
+    'accounts_payable', 'net_assets_brought_forward'
+  ) then
+    raise exception 'この科目は使用停止できません' using errcode = '23514';
   end if;
   update accounting.accounts
      set name = p_name, category = p_category, is_cash = p_is_cash,
