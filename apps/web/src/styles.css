@@ -43,9 +43,10 @@ fieldset.plain { border: 0; padding: 0; margin: 0; }
 .entry th, .entry td { border-bottom: 1px solid #ddd; padding: 0.35rem 0.5rem; text-align: left; vertical-align: top; }
 .check { flex-direction: row; align-items: center; gap: 0.4rem; font-size: 0.95rem; margin-bottom: 0.5rem; }
 .check input { width: auto; }
-.note { font-size: 0.85rem; color: #555; margin: 0.25rem 0; }
+.hint { font-size: 0.85rem; color: #555; margin: 0.25rem 0; }
 .editor { border: 1px solid #ddd; border-radius: 6px; padding: 0.75rem 1rem; margin: 0 0 1rem; display: grid; gap: 0.6rem; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); align-items: end; }
-.editor h3, .editor .submit, .editor .error, .editor .note, .editor fieldset { grid-column: 1 / -1; }
+.editor h3, .editor .submit, .editor .error, .editor .hint, .editor fieldset { grid-column: 1 / -1; }
 .editor fieldset.plain { display: grid; gap: 0.4rem; }
 .alias-row { display: flex; gap: 0.4rem; margin-bottom: 0.4rem; }
 .alias-row input { flex: 1; }
+nav[aria-label="会計の画面"] { justify-content: center; margin-top: 1rem; }

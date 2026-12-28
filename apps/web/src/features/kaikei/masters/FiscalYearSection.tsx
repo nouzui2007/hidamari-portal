@@ -29,7 +29,7 @@ export function FiscalYearSection({ api, onChanged, onBusyChange }: SectionProps
                 {next}年度を作成
               </button>
             ) : (
-              <p className="note">作成できるのは翌年度までです。</p>
+              <p className="hint">作成できるのは翌年度までです。</p>
             )}
             <table>
               <thead>

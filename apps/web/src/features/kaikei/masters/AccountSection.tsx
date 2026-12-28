@@ -126,8 +126,8 @@ function AccountEditor({
           使用停止
         </label>
       )}
-      {initial && !canDisable && <p className="note">この科目は使用停止できません。</p>}
-      {coded && <p className="note">初期科目のため、区分・現金預金・消込対象は変更できません。</p>}
+      {initial && !canDisable && <p className="hint">この科目は使用停止できません。</p>}
+      {coded && <p className="hint">初期科目のため、区分・現金預金・消込対象は変更できません。</p>}
       {error && (
         <p role="alert" className="error">
           {error}

@@ -6,7 +6,7 @@ import type { ApiError } from '../api';
 export type Notice = { kind: 'success'; text: string } | { kind: 'error'; text: string };
 
 /** 書き込みの結果。stale は保存前の確認で、ほかで変更されていたこと */
-export type Outcome = 'saved' | 'failed' | 'stale' | 'busy';
+export type Outcome = 'saved' | 'failed' | 'stale' | 'busy' | 'unknown' | 'duplicate';
 
 export const STALE_TEXT = 'ほかで変更されています。開き直してください。';
 
@@ -15,7 +15,7 @@ export function masterErrorMessage(error: ApiError): string {
   const auth = authMessage(error);
   if (auth) return auth;
   // コードがないのは通信の失敗や時間切れ。DB側で反映された可能性がある
-  if (!error.code) return '通信に失敗しました。反映されたかどうか分かりません。一覧を読み直して確認してください。';
+  if (!error.code) return '通信に失敗しました。反映されたかどうか分かりません。下の一覧で確認してください。';
   if (error.code === '23505') {
     if (error.message.includes('partners_profile_id_key')) return 'この利用者は、ほかの取引先にすでに紐付いています。';
     if (error.message.includes('fiscal_years_year_key')) return 'その年度はすでに作成されています';
@@ -28,6 +28,8 @@ export function masterErrorMessage(error: ApiError): string {
 export interface WriteArgs<T extends { id: number }> {
   /** 保存の直前に最新の行を取り直し、開いたときの行と違えば保存しない */
   guard?: { fetchRows: () => Promise<T[]>; row: T };
+  /** 保存の直前に取り直し、条件に当たれば保存せず duplicate を返す。取り直せなければ保存しない */
+  precheck?: { fetchRows: () => Promise<T[]>; exists: (rows: T[]) => boolean; duplicateText: string; failText: string };
   action: () => Promise<ApiError | null>;
   successText: string;
 }
@@ -37,10 +39,12 @@ export interface MasterList<R> {
   notice: Notice | null;
   setNotice: (notice: Notice | null) => void;
   busy: boolean;
+  /** 一覧が読み直せず、表示が古いかもしれない */
+  listStale: boolean;
   /** 一覧を読み直す。失敗は戻り値で返す(表示は呼び出し側が決める) */
   reload: () => Promise<boolean>;
-  /** 画面の操作のための最新の取得。失敗なら案内を出して null */
-  fetchFresh: <T>(fetch: () => Promise<T>) => Promise<T | null>;
+  /** 画面の操作のための最新の取得。失敗なら案内を出して null(failText で文言を変えられる) */
+  fetchFresh: <T>(fetch: () => Promise<T>, failText?: string) => Promise<T | null>;
   write: <T extends { id: number }>(args: WriteArgs<T>) => Promise<Outcome>;
 }
 
@@ -54,6 +58,7 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
   const [state, setState] = useState<MasterList<R>['state']>({ kind: 'loading' });
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
+  const [listStale, setListStale] = useState(false);
   const busyRef = useRef(false);
   const loadedRef = useRef(false);
 
@@ -61,11 +66,13 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
     try {
       const data = await load();
       loadedRef.current = true;
+      setListStale(false);
       setState({ kind: 'ready', data });
       return true;
     } catch (error) {
       // 読み込み済みの一覧は残す。読み込めなかったことは戻り値で呼び出し側に任せる
       if (!loadedRef.current) setState({ kind: 'error', message: authMessage(error) ?? '一覧を読み込めませんでした。' });
+      else setListStale(true);
       return false;
     }
   }, [load]);
@@ -74,17 +81,17 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
     void reload();
   }, [reload]);
 
-  const fetchFresh = useCallback(async <T,>(fetch: () => Promise<T>): Promise<T | null> => {
+  const fetchFresh = useCallback(async <T,>(fetch: () => Promise<T>, failText?: string): Promise<T | null> => {
     try {
       return await fetch();
     } catch (error) {
-      setNotice({ kind: 'error', text: authMessage(error) ?? '最新の内容を取得できませんでした。保存していません。' });
+      setNotice({ kind: 'error', text: authMessage(error) ?? failText ?? '最新の内容を取得できませんでした。保存していません。' });
       return null;
     }
   }, []);
 
   const write = useCallback(
-    async <T extends { id: number }>({ guard, action, successText }: WriteArgs<T>): Promise<Outcome> => {
+    async <T extends { id: number }>({ guard, precheck, action, successText }: WriteArgs<T>): Promise<Outcome> => {
       if (busyRef.current) return 'busy';
       busyRef.current = true;
       setBusy(true);
@@ -97,7 +104,19 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
           if (!current || JSON.stringify(current) !== JSON.stringify(guard.row)) {
             const reloaded = await reload();
             setNotice({ kind: 'error', text: reloaded ? STALE_TEXT : `${STALE_TEXT}一覧を読み直せませんでした。` });
+            // 表示が古いかもしれないので、取引の登録の選択肢も読み直す
+            onChanged();
             return 'stale';
+          }
+        }
+        if (precheck) {
+          const rows = await fetchFresh(precheck.fetchRows, precheck.failText);
+          if (!rows) return 'failed';
+          if (precheck.exists(rows)) {
+            const reloaded = await reload();
+            setNotice({ kind: 'error', text: reloaded ? precheck.duplicateText : `${precheck.duplicateText}一覧を読み直せませんでした。` });
+            onChanged();
+            return 'duplicate';
           }
         }
         const error = await action();
@@ -107,7 +126,10 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
           const reloaded = await reload();
           setNotice({ kind: 'error', text: reloaded ? text : `${text}一覧を読み直せませんでした。` });
           // 結果が分からないときは、取引の登録の選択肢も読み直して反映を確かめる
-          if (!error.code) onChanged();
+          if (!error.code) {
+            onChanged();
+            return 'unknown';
+          }
           return 'failed';
         }
         const reloaded = await reload();
@@ -123,7 +145,7 @@ export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChan
     [fetchFresh, reload, onChanged, onBusyChange],
   );
 
-  return { state, notice, setNotice, busy, reload, fetchFresh, write };
+  return { state, notice, setNotice, busy, listStale, reload, fetchFresh, write };
 }
 
 function MasterNotice({ notice }: { notice: Notice | null }) {
@@ -155,6 +177,14 @@ export function Loaded<R>({ list, children }: { list: MasterList<R>; children: (
   return (
     <>
       <MasterNotice notice={list.notice} />
+      {list.listStale && (
+        <p className="hint">
+          一覧を読み直せていません。表示は前の内容です。{' '}
+          <button type="button" className="secondary" onClick={() => void list.reload()}>
+            一覧を再取得
+          </button>
+        </p>
+      )}
       <fieldset className="plain" disabled={list.busy}>
         {children(state.data)}
         {list.busy && <p role="status">保存中…</p>}

@@ -1031,3 +1031,105 @@ describe('外れた値の案内と、保存の解除(2回目)', () => {
     expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
+
+describe('結果が分からない取引先の追加と、古い表示(3回目)', () => {
+  it('追加が反映されていたら、入力を閉じて同じ名称の取引先があると知らせ、送り直さない', async () => {
+    // 保存は偽のDBに届いて登録されたが、応答だけが届かなかった
+    const holder: { store?: Row } = {};
+    const fake = await signIn({
+      handle: (call) => {
+        if (call.path !== '/rest/v1/rpc/create_partner') return undefined;
+        holder.store!.partners.push({ id: 555, name: call.body.p_name, kind: 'business', aliases: [], member_id: null, profile_id: null });
+        throw new TypeError('Failed to fetch');
+      },
+    });
+    holder.store = fake.store as unknown as Row;
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空四郎');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(
+      await screen.findByText('同じ名称の取引先がすでに登録されています。前の保存は反映されていたため、入力を閉じました。'),
+    ).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: '取引先の追加' })).toBeNull();
+    expect(calls(fake, '/rest/v1/rpc/create_partner')).toHaveLength(1);
+  });
+
+  it('一覧が取り直せないあいだは保存せず、取り直せてから保存する', async () => {
+    let failCreate = true;
+    let failPartners = false;
+    const { user, ...fake } = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_partner' && failCreate) throw new TypeError('Failed to fetch');
+        if (call.method === 'GET' && call.path === '/rest/v1/partners' && failPartners)
+          return json({ code: '57014', message: '架空の時間切れ' }, 500);
+        return undefined;
+      },
+    });
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空五郎');
+    failPartners = true;
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText(/反映されたかどうか分かりません/);
+    // 一覧が読めないので、再取得の案内を出す
+    expect(screen.getByRole('button', { name: '一覧を再取得' })).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/create_partner')).toHaveLength(1);
+
+    // 取り直せないあいだは、次の保存もしない
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('一覧を取り直せませんでした。保存していません。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/create_partner')).toHaveLength(1);
+    expect(screen.getByLabelText('名称')).toBeTruthy();
+
+    // 取り直せたら、同じ名称がなければ保存する
+    failPartners = false;
+    failCreate = false;
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('取引先を追加しました。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/create_partner')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: '一覧を再取得' })).toBeNull();
+  });
+
+  it('同じ名称の取引先が見つかれば、取り直せてからの保存も送らない', async () => {
+    let failCreate = true;
+    let failPartners = false;
+    const fake = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_partner' && failCreate) throw new TypeError('Failed to fetch');
+        if (call.method === 'GET' && call.path === '/rest/v1/partners' && failPartners)
+          return json({ code: '57014', message: '架空の時間切れ' }, 500);
+        return undefined;
+      },
+    });
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '取引先を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空六郎');
+    failPartners = true;
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText(/反映されたかどうか分かりません/);
+    // 一覧が読めないあいだに、ほかで同じ名称が登録された
+    fake.store.partners.push({ id: 556, name: '架空六郎', kind: 'business', aliases: [], member_id: null, profile_id: null });
+    failPartners = false;
+    failCreate = false;
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText(/同じ名称の取引先がすでに登録されています/)).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/create_partner')).toHaveLength(1);
+  });
+
+  it('ほかで変更されていた保存の後も、取引先の選択肢を読み直す', async () => {
+    const { user, ...fake } = await signIn();
+    const optionReads = () => fake.calls.filter((c) => c.path === '/rest/v1/accounts' && c.params.has('is_disabled')).length;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '架空の費目を変更' }));
+    fake.store.accounts.find((a) => a.id === 10)!.name = '外で変えた名前';
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '手元の名前');
+    const before = optionReads();
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('ほかで変更されています。開き直してください。')).toBeTruthy();
+    await waitFor(() => expect(optionReads()).toBeGreaterThan(before));
+  });
+});

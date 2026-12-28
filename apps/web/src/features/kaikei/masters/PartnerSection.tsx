@@ -120,10 +120,10 @@ function PartnerEditor({
           </select>
         </label>
       )}
-      {individual && initial?.member_id != null && <p className="note">会員と紐付いています。この画面では変えません。</p>}
+      {individual && initial?.member_id != null && <p className="hint">会員と紐付いています。この画面では変えません。</p>}
       {unlinking && (
         <>
-          <p className="note">事業者に変えると、{unlinkParts.join('と')}との紐付けが外れます。</p>
+          <p className="hint">事業者に変えると、{unlinkParts.join('と')}との紐付けが外れます。</p>
           <label className="check">
             <input type="checkbox" checked={draft.confirmUnlink} onChange={(e) => update({ confirmUnlink: e.target.checked })} />
             紐付けが外れることを確認しました
@@ -156,6 +156,8 @@ export function PartnerSection({ api, onChanged, onBusyChange }: SectionProps) {
   const list = useMasterList(load, { onChanged, onBusyChange });
   const [editing, setEditing] = useState<Editing<MasterPartner> | null>(null);
   const [query, setQuery] = useState('');
+  // 追加の結果が分からず、一覧でも確かめられていない。次の保存の前に取り直す
+  const [unsure, setUnsure] = useState(false);
   const serial = useRef(0);
 
   async function openRow(id: number) {
@@ -168,12 +170,38 @@ export function PartnerSection({ api, onChanged, onBusyChange }: SectionProps) {
 
   async function save(current: Editing<MasterPartner>, input: PartnerInput) {
     const id = current.id;
+    // 結果が分からない追加の後は、同じ名称が入っていないか確かめてから保存する(二重登録を防ぐ)
+    const precheck =
+      id === null && unsure
+        ? {
+            fetchRows: () => api.listPartners(),
+            exists: (rows: MasterPartner[]) => rows.some((p) => p.name === input.name),
+            duplicateText: '同じ名称の取引先がすでに登録されています。前の保存は反映されていたため、入力を閉じました。',
+            failText: '一覧を取り直せませんでした。保存していません。',
+          }
+        : undefined;
     const outcome = await list.write({
       guard: id !== null && current.row ? { fetchRows: () => api.listPartners(), row: current.row } : undefined,
+      precheck,
       action: () => (id === null ? api.createPartner(input) : api.updatePartner(id, input)),
       successText: id === null ? '取引先を追加しました。' : '取引先を変更しました。',
     });
-    if (outcome === 'saved' || outcome === 'stale') setEditing(null);
+    if (outcome === 'saved' || outcome === 'duplicate') setUnsure(false);
+    if (outcome === 'saved' || outcome === 'stale' || outcome === 'duplicate') setEditing(null);
+    if (outcome === 'unknown' && id === null) {
+      // 反映されたかを一覧で確かめる。取り直せなければ、次の保存の前にもう一度確かめる
+      const rows = await list.fetchFresh(() => api.listPartners(), '一覧を取り直せませんでした。反映されたかどうか分かりません。');
+      if (!rows) return setUnsure(true);
+      if (rows.some((p) => p.name === input.name)) {
+        setUnsure(false);
+        setEditing(null);
+        list.setNotice({
+          kind: 'error',
+          text: '同じ名称の取引先がすでに登録されています。前の保存は反映されていたため、入力を閉じました。',
+        });
+        await list.reload();
+      }
+    }
   }
 
   return (
