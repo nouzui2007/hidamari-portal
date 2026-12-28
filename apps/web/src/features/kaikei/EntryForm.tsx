@@ -134,7 +134,10 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     }
     if (removed.length === 0) return;
     setForm({ ...form, payment, partnerId, lines });
-    setDropped(removed);
+    // 外す前の内容で作った重複の確認は使えないので消す(残すと外す前の内容で登録される)
+    setNotice((current) => (current.kind === 'duplicate' ? { kind: 'none' } : current));
+    // 前の案内は残し、同じ文言は重複させない
+    setDropped((previous) => [...previous, ...removed.filter((r) => !previous.includes(r))]);
   }, [masters, form]);
 
   async function applyLastUsed(partnerId: string, type: EntryType) {
@@ -207,6 +210,7 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
   function reset(keepHeader: boolean) {
     renewKey();
     lookupRef.current++;
+    setDropped([]);
     setForm((f) =>
       keepHeader ? { ...emptyForm(), type: f.type, date: f.date, payment: f.payment } : emptyForm(),
     );

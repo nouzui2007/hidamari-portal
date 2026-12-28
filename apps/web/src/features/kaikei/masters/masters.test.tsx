@@ -32,6 +32,7 @@ function seed(): Store {
       { id: 9, code: 'supplies', name: '消耗品費', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
       { id: 10, code: null, name: '架空の費目', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
       { id: 11, code: null, name: '停止中の費目', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: true },
+      { id: 12, code: null, name: '架空の預金口座', category: 'asset', is_cash: true, is_reconcilable: false, is_disabled: false },
     ],
     activities: [
       { id: 201, name: '架空講座', is_disabled: false },
@@ -874,5 +875,159 @@ describe('選択肢の再取得', () => {
     await user.click(entryNav());
     const options = within(screen.getByLabelText('科目')).getAllByRole('option').map((o) => o.textContent);
     expect(options).toContain('Bの科目');
+  });
+});
+
+describe('外れた値の案内と、保存の解除(2回目)', () => {
+  /** 取引の登録の中身を埋める。決済口座は引数で選ぶ */
+  async function fillWith(user: User, payment: string, amount = '1200') {
+    await screen.findByRole('heading', { name: '取引の登録' });
+    await user.selectOptions(screen.getByLabelText('決済口座'), payment);
+    await user.selectOptions(screen.getByLabelText('科目'), '消耗品費');
+    await user.type(screen.getByLabelText('金額(円)'), amount);
+    await user.selectOptions(screen.getByLabelText('事業区分'), '非収益事業');
+  }
+
+  const sameDayEntry = () => ({
+    id: 1,
+    entry_number: 1,
+    entry_date: todayInJapan(),
+    status: 'active' as const,
+    idempotency_key: 'other-1',
+    journal_lines: [
+      { line_no: 1, side: 'debit' as const, account_id: 9, amount: 1200, partner_id: null, activity_id: null, business_category: 'non_profit', note: '' },
+    ],
+  });
+
+  it('外れた決済口座の重複の確認は消え、確認して登録でも外す前の内容は送られない', async () => {
+    const fake = await signIn({ entries: [sameDayEntry()] });
+    const { user } = fake;
+    await fillWith(user, '架空の預金口座');
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    expect(await screen.findByRole('button', { name: '確認して登録する' })).toBeTruthy();
+
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '架空の預金口座を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('勘定科目を変更しました。');
+
+    await user.click(entryNav());
+    expect(await screen.findByText(/決済口座「架空の預金口座」/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '確認して登録する' })).toBeNull();
+    expect(screen.queryByText(/同じ日付・金額・取引先/)).toBeNull();
+    expect((screen.getByLabelText('決済口座') as HTMLSelectElement).value).toBe('');
+
+    // 決済口座を選び直し、金額を変えて登録する。外した口座の行は送られない
+    await user.selectOptions(screen.getByLabelText('決済口座'), '現金');
+    await user.clear(screen.getByLabelText('金額(円)'));
+    await user.type(screen.getByLabelText('金額(円)'), '1300');
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    await waitFor(() => expect(calls(fake, '/rest/v1/rpc/create_entry')).toHaveLength(1));
+    const lines = bodyOf(fake, '/rest/v1/rpc/create_entry').p_lines as { account_id: number }[];
+    expect(lines.some((l) => l.account_id === 12)).toBe(false);
+  });
+
+  it('取引先が外れたら、取引先を空にして知らせる', async () => {
+    const fake = await signIn();
+    const { user, store } = fake;
+    await screen.findByRole('heading', { name: '取引の登録' });
+    await user.selectOptions(screen.getByLabelText('取引先'), '架空商店');
+    store.partners = store.partners.filter((p) => p.id !== 101);
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '別の講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('活動を追加しました。');
+    await user.click(entryNav());
+    expect(await screen.findByText(/取引先「架空商店」/)).toBeTruthy();
+    expect((screen.getByLabelText('取引先') as HTMLSelectElement).value).toBe('');
+  });
+
+  it('使える値は外さず、知らせもしない', async () => {
+    const { user } = await signIn();
+    await fillWith(user, '現金');
+    await user.selectOptions(screen.getByLabelText('活動'), '架空講座');
+    await user.selectOptions(screen.getByLabelText('取引先'), 'テスト太郎');
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '別の講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('活動を追加しました。');
+    await user.click(entryNav());
+    await screen.findByRole('heading', { name: '取引の登録' });
+    expect((screen.getByLabelText('決済口座') as HTMLSelectElement).value).toBe('1');
+    expect((screen.getByLabelText('科目') as HTMLSelectElement).value).toBe('9');
+    expect((screen.getByLabelText('活動') as HTMLSelectElement).value).toBe('201');
+    expect((screen.getByLabelText('取引先') as HTMLSelectElement).value).toBe('102');
+    expect(screen.queryByText(/外しました/)).toBeNull();
+  });
+
+  it('外した案内は、別の値を外すたびに積み上がる', async () => {
+    const { user } = await signIn();
+    await fillWith(user, '架空の預金口座');
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '架空の預金口座を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('勘定科目を変更しました。');
+    await user.click(await screen.findByRole('button', { name: '消耗品費を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('勘定科目を変更しました。');
+    await user.click(entryNav());
+    expect(await screen.findByText(/決済口座「架空の預金口座」/)).toBeTruthy();
+    expect(screen.getByText(/科目「消耗品費」/)).toBeTruthy();
+  });
+
+  it('登録に成功したら、外した案内は消える', async () => {
+    const { user } = await signIn();
+    await fillWith(user, '現金');
+    await user.selectOptions(screen.getByLabelText('活動'), '架空講座');
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '架空講座を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('活動を変更しました。');
+    await user.click(entryNav());
+    expect(await screen.findByText(/活動「架空講座」/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    expect(await screen.findByText('登録しました。')).toBeTruthy();
+    expect(screen.queryByText(/外しました/)).toBeNull();
+  });
+
+  it('保存直前の取り直しが失敗したら、保存せず、切替の無効化も解除される', async () => {
+    let failFetch = false;
+    const fake = await signIn({
+      handle: (call) =>
+        failFetch && call.method === 'GET' && call.path === '/rest/v1/accounts' && !call.params.has('is_disabled')
+          ? json({ code: '57014', message: '架空の時間切れ' }, 500)
+          : undefined,
+    });
+    const { user } = fake;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '架空の費目を変更' }));
+    failFetch = true;
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('最新の内容を取得できませんでした。保存していません。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/update_account')).toHaveLength(0);
+    expect(entryNav().disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '活動' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('保存でエラーが返った後も、切替の無効化は解除される', async () => {
+    const { user } = await signIn({
+      handle: (call) =>
+        call.path === '/rest/v1/rpc/create_activity' ? json({ code: '23514', message: '活動の名称が不正です' }, 400) : undefined,
+    });
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空の名称');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動の名称が不正です')).toBeTruthy();
+    expect(entryNav().disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '勘定科目' }) as HTMLButtonElement).disabled).toBe(false);
+    expect((screen.getByRole('button', { name: '保存' }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
