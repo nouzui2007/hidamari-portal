@@ -1,6 +1,9 @@
 -- 会計の土台: 利用者、権限、マスタ、年度、操作履歴
 -- 書き込みはDB関数のみ。テーブルへの直接の書き込み権限は与えない。
 
+-- このロールが今後作る関数に PUBLIC の実行権限を付けない(in schema を付けると外せない)
+alter default privileges revoke execute on functions from public;
+
 create schema if not exists accounting;
 create schema if not exists private; -- 内部関数。APIに公開しない
 
@@ -22,6 +25,7 @@ create table accounting.member_roles (
 
 create table accounting.accounts (
   id bigint generated always as identity primary key,
+  code text unique, -- 仕訳の規則が参照する初期科目だけが持つ
   name text not null unique check (btrim(name) <> ''),
   category text not null
     check (category in ('asset', 'liability', 'net_asset', 'revenue', 'expense')),
@@ -43,8 +47,13 @@ create table accounting.partners (
   kind text not null check (kind in ('business', 'individual')),
   aliases text[] not null default '{}',
   member_id bigint references accounting.members (id),
-  profile_id uuid references public.profiles (id)
+  profile_id uuid references public.profiles (id),
+  check (kind = 'individual' or (member_id is null and profile_id is null))
 );
+create unique index partners_member_id_key on accounting.partners (member_id)
+  where member_id is not null;
+create unique index partners_profile_id_key on accounting.partners (profile_id)
+  where profile_id is not null;
 
 create table accounting.activities (
   id bigint generated always as identity primary key,
@@ -93,8 +102,20 @@ as $$
   select exists (select 1 from public.profiles p where p.id = auth.uid() and p.active)
 $$;
 
+-- 二要素認証が必要な利用者か(管理者・会計・閲覧)
+create function private.requires_mfa(p_user_id uuid) returns boolean
+language sql stable security definer set search_path = ''
+as $$
+  select exists (
+    select 1 from public.profiles p where p.id = p_user_id and p.is_admin
+  ) or exists (
+    select 1 from accounting.member_roles r
+    where r.user_id = p_user_id and r.role in ('accountant', 'viewer')
+  )
+$$;
+
 -- 業務を使える状態か: 利用中、仮パスワードでない。
--- 管理者・会計・閲覧を持つ利用者は aal2 も必須(提出者を兼ねていても同じ)。
+-- 二要素認証が必要な利用者は aal2 も必須(提出者を兼ねていても同じ)。
 create function private.is_usable() returns boolean
 language sql stable security definer set search_path = ''
 as $$
@@ -103,16 +124,7 @@ as $$
     where p.id = auth.uid()
       and p.active
       and not p.must_change_password
-      and (
-        private.is_aal2()
-        or not (
-          p.is_admin
-          or exists (
-            select 1 from accounting.member_roles r
-            where r.user_id = p.id and r.role in ('accountant', 'viewer')
-          )
-        )
-      )
+      and (private.is_aal2() or not private.requires_mfa(p.id))
   )
 $$;
 
@@ -213,21 +225,32 @@ begin
   return v_id;
 end $$;
 
+-- code のある科目は、名称だけ変更できる
 create function accounting.update_account(
   p_id bigint, p_name text, p_category text,
   p_is_cash boolean, p_is_reconcilable boolean, p_is_disabled boolean
 ) returns void
 language plpgsql security definer set search_path = ''
 as $$
+declare v_old accounting.accounts;
 begin
   perform private.require_role(array['accountant']);
+  select * into v_old from accounting.accounts where id = p_id for update;
+  if not found then
+    raise exception '対象がありません' using errcode = 'P0002';
+  end if;
+  if v_old.code is not null and (
+    p_category is distinct from v_old.category
+    or p_is_cash is distinct from v_old.is_cash
+    or p_is_reconcilable is distinct from v_old.is_reconcilable
+    or p_is_disabled is distinct from v_old.is_disabled
+  ) then
+    raise exception 'この科目は名称だけ変更できます' using errcode = '23514';
+  end if;
   update accounting.accounts
      set name = p_name, category = p_category, is_cash = p_is_cash,
          is_reconcilable = p_is_reconcilable, is_disabled = p_is_disabled
    where id = p_id;
-  if not found then
-    raise exception '対象がありません' using errcode = 'P0002';
-  end if;
 end $$;
 
 create function accounting.create_partner(
@@ -332,6 +355,13 @@ as $$
 declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('accounting.fiscal_years'));
+  -- 最初の1件を除き、既存の年度に連続する年だけ作れる(重複は unique 制約で拒否する)
+  if exists (select 1 from accounting.fiscal_years)
+     and not exists (select 1 from accounting.fiscal_years f
+                     where f.year between p_year - 1 and p_year + 1) then
+    raise exception '年度は既存の年度に続けて作成してください' using errcode = '23514';
+  end if;
   insert into accounting.fiscal_years (year, start_date, end_date)
   values (p_year, make_date(p_year, 3, 1), make_date(p_year + 1, 3, 1) - 1)
   returning id into v_id;
@@ -342,9 +372,7 @@ end $$;
 -- 最初にロックを取ってから権限を検査する。
 -- 2人の管理者が同時に互いを外して、管理者がいなくなることを防ぐ。
 
-create function accounting.set_user_permissions(
-  p_user_id uuid, p_roles text[], p_is_admin boolean
-) returns void
+create function public.set_user_admin(p_user_id uuid, p_is_admin boolean) returns void
 language plpgsql security definer set search_path = ''
 as $$
 begin
@@ -353,22 +381,14 @@ begin
   if p_user_id = auth.uid() then
     raise exception '自分の権限は変更できません' using errcode = '42501';
   end if;
-  if p_roles is null or p_is_admin is null then
-    raise exception '権限の指定がありません' using errcode = '22004';
-  end if;
   update public.profiles set is_admin = p_is_admin where id = p_user_id;
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
-  delete from accounting.member_roles
-   where user_id = p_user_id and role <> all (p_roles);
-  insert into accounting.member_roles (user_id, role)
-  select p_user_id, r.role from (select distinct unnest(p_roles) as role) r
-  on conflict do nothing;
 end $$;
 
 -- Auth側のログイン停止は、管理者用Edge Functionが別に行う。
-create function accounting.set_user_active(p_user_id uuid, p_active boolean) returns void
+create function public.set_user_active(p_user_id uuid, p_active boolean) returns void
 language plpgsql security definer set search_path = ''
 as $$
 begin
@@ -381,6 +401,28 @@ begin
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
+end $$;
+
+create function accounting.set_user_roles(p_user_id uuid, p_roles text[]) returns void
+language plpgsql security definer set search_path = ''
+as $$
+begin
+  perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('accounting.user_admin'));
+  perform private.require_admin();
+  if p_user_id = auth.uid() then
+    raise exception '自分の権限は変更できません' using errcode = '42501';
+  end if;
+  if p_roles is null then
+    raise exception '権限の指定がありません' using errcode = '22004';
+  end if;
+  if not exists (select 1 from public.profiles where id = p_user_id) then
+    raise exception '対象がありません' using errcode = 'P0002';
+  end if;
+  delete from accounting.member_roles
+   where user_id = p_user_id and role <> all (p_roles);
+  insert into accounting.member_roles (user_id, role)
+  select p_user_id, r.role from (select distinct unnest(p_roles) as role) r
+  on conflict do nothing;
 end $$;
 
 -- ---------------------------------------------------------------- 読み取り関数(名称だけを返す)
@@ -420,6 +462,15 @@ begin
   return query select p.id, p.display_name from public.profiles p order by p.display_name, p.id;
 end $$;
 
+-- 自分の状態だけを返す。aal1・仮パスワード中・停止中でも呼べる(画面の案内用)
+create function public.my_status()
+returns table (active boolean, must_change_password boolean, mfa_required boolean)
+language sql stable security definer set search_path = ''
+as $$
+  select p.active, p.must_change_password, private.requires_mfa(p.id)
+  from public.profiles p where p.id = auth.uid()
+$$;
+
 -- ---------------------------------------------------------------- RLS
 
 alter table public.profiles enable row level security;
@@ -449,13 +500,22 @@ declare
   t text;
 begin
   foreach t in array array[
-    'accounts', 'members', 'partners', 'activities', 'grants', 'fiscal_years', 'audit_log'
+    'accounts', 'members', 'partners', 'activities', 'grants', 'fiscal_years'
   ] loop
     execute format(
       'create policy books_select on accounting.%I for select to authenticated
          using ((select private.has_role(array[''accountant'', ''viewer''])))', t);
   end loop;
 end $$;
+
+-- 利用者と権限の履歴は管理者だけ。ほかは会計・閲覧
+create policy split_select on accounting.audit_log for select to authenticated
+  using (
+    case when table_name in ('public.profiles', 'accounting.member_roles')
+      then (select private.is_admin())
+      else (select private.has_role(array['accountant', 'viewer']))
+    end
+  );
 
 -- ---------------------------------------------------------------- 実行・参照権限
 
@@ -467,14 +527,40 @@ revoke all on all tables in schema accounting from public, anon, authenticated, 
 revoke all on all sequences in schema accounting from public, anon, authenticated, service_role;
 revoke all on all functions in schema accounting from public, anon, authenticated, service_role;
 revoke all on all functions in schema private from public, anon, authenticated, service_role;
+-- public の関数には Supabase の既定権限が付くので外す
+revoke all on function
+  public.my_status(), public.set_user_admin(uuid, boolean), public.set_user_active(uuid, boolean)
+  from public, anon, authenticated, service_role;
 
 grant usage on schema accounting to authenticated;
 grant select on all tables in schema accounting to authenticated;
-grant execute on all functions in schema accounting to authenticated;
+
+-- 公開する関数は1つずつ許可する
+grant execute on function
+  public.my_status(),
+  public.set_user_admin(uuid, boolean),
+  public.set_user_active(uuid, boolean),
+  accounting.set_user_roles(uuid, text[]),
+  accounting.create_account(text, text, boolean, boolean),
+  accounting.update_account(bigint, text, text, boolean, boolean, boolean),
+  accounting.create_partner(text, text, text[], bigint, uuid),
+  accounting.update_partner(bigint, text, text, text[], bigint, uuid),
+  accounting.create_activity(text),
+  accounting.update_activity(bigint, text, boolean),
+  accounting.create_grant(text),
+  accounting.update_grant(bigint, text),
+  accounting.create_member(text),
+  accounting.update_member(bigint, text),
+  accounting.create_fiscal_year(integer),
+  accounting.list_account_names(),
+  accounting.list_activity_names(),
+  accounting.list_business_partner_names(),
+  accounting.list_user_names()
+  to authenticated;
 
 -- RLSのポリシーから呼ぶ判定だけを許可する(private はAPIに公開しない)
 grant usage on schema private to authenticated;
 grant execute on function
-  private.is_aal2(), private.is_active_self(), private.is_usable(),
+  private.is_active_self(), private.is_usable(),
   private.has_role(text[]), private.is_admin()
   to authenticated;

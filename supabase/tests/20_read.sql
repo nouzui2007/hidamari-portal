@@ -10,13 +10,13 @@ select tests.login('accountant'); set role authenticated;
 select tests.eq('会計: 科目を参照', 'select count(*) from accounting.accounts', 46);
 select tests.eq('会計: profilesは自分の行だけ', 'select count(*) from public.profiles', 1);
 select tests.eq('会計: 全員の表示名', 'select count(*) from accounting.list_user_names()', 9);
-select tests.eq('会計: 操作履歴を参照', 'select (count(*) > 0)::int from accounting.audit_log', 1);
+select tests.eq('会計: 操作履歴は科目の46件(利用者と権限は除く)', 'select count(*) from accounting.audit_log', 46);
 select tests.eq('会計: 自分の権限だけ', 'select count(*) from accounting.member_roles', 1);
 reset role;
 select tests.login('viewer'); set role authenticated;
 select tests.eq('閲覧: 科目を参照', 'select count(*) from accounting.accounts', 46);
 select tests.eq('閲覧: 全員の表示名', 'select count(*) from accounting.list_user_names()', 9);
-select tests.eq('閲覧: 操作履歴を参照', 'select (count(*) > 0)::int from accounting.audit_log', 1);
+select tests.eq('閲覧: 操作履歴は科目の46件', 'select count(*) from accounting.audit_log', 46);
 reset role;
 
 -- 提出者(aal1でよい)
@@ -33,7 +33,9 @@ select tests.login('admin'); set role authenticated;
 select tests.eq('管理者: 全profiles', 'select count(*) from public.profiles', 9);
 select tests.eq('管理者: 全member_roles', 'select count(*) from accounting.member_roles', 7);
 select tests.eq('管理者のみ: 科目は0件', 'select count(*) from accounting.accounts', 0);
-select tests.eq('管理者のみ: 操作履歴は0件', 'select count(*) from accounting.audit_log', 0);
+select tests.eq('管理者のみ: マスタの履歴は0件', $$select count(*) from accounting.audit_log
+  where table_name not in ('public.profiles','accounting.member_roles')$$, 0);
+select tests.eq('管理者のみ: 利用者と権限の履歴は参照', 'select count(*) from accounting.audit_log', 16);
 select tests.throws('管理者のみ: 名称関数は不可', 'select * from accounting.list_account_names()');
 reset role;
 

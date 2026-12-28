@@ -37,7 +37,7 @@ call() {
 begin;
 select set_config('request.jwt.claims', '{"sub":"$1","aal":"aal2"}', true);
 set local role authenticated;
-select accounting.set_user_permissions('$2', '{}', false);
+select public.set_user_admin('$2', false);
 select pg_sleep($3);
 commit;
 SQL

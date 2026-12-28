@@ -23,8 +23,9 @@ select tests.throws('年度の重複は不可', 'select accounting.create_fiscal
 select tests.throws('区分の不正は不可', $$select accounting.create_account('y','other')$$, '23514');
 select tests.throws('空の名称は不可', $$select accounting.create_activity('  ')$$, '23514');
 select tests.throws('存在しない対象の変更', $$select accounting.update_member(-1,'z')$$, 'P0002');
-select tests.throws('会計のみ: 権限変更不可', $$select accounting.set_user_permissions(tests.uid('norole'),'{viewer}',false)$$);
-select tests.throws('会計のみ: 利用停止不可', $$select accounting.set_user_active(tests.uid('norole'),false)$$);
+select tests.throws('会計のみ: 権限変更不可', $$select accounting.set_user_roles(tests.uid('norole'),'{viewer}')$$);
+select tests.throws('会計のみ: 管理者フラグ不可', $$select public.set_user_admin(tests.uid('norole'),true)$$);
+select tests.throws('会計のみ: 利用停止不可', $$select public.set_user_active(tests.uid('norole'),false)$$);
 select tests.throws('監査ログの直接追加不可', $$insert into accounting.audit_log (action, table_name) values ('x','y')$$);
 select tests.throws('監査ログの削除不可', 'delete from accounting.audit_log');
 select tests.eq('変更前後と操作者が残る', $$select count(*) from accounting.audit_log
@@ -38,6 +39,39 @@ select tests.eq('提出者: 停止活動は出ない', 'select count(*) from acc
 select tests.eq('提出者: 事業者の取引先だけ', 'select count(*) from accounting.list_business_partner_names()', 1);
 select tests.eq('提出者: 取引先テーブルは0件', 'select count(*) from accounting.partners', 0);
 select tests.eq('提出者: 会員名簿は0件', 'select count(*) from accounting.members', 0);
+reset role;
+
+-- 科目の保護
+select tests.login('accountant'); set role authenticated;
+select tests.lives('code科目: 名称は変更できる', $$select accounting.update_account(id,'普通預金(架空)',category,is_cash,is_reconcilable,is_disabled)
+  from accounting.accounts where code = 'bank_1'$$);
+select tests.throws('code科目: 区分は変更不可', $$select accounting.update_account(id,name,'liability',false,is_reconcilable,is_disabled)
+  from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.throws('code科目: 現金預金は変更不可', $$select accounting.update_account(id,name,category,false,is_reconcilable,is_disabled)
+  from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.throws('code科目: 消込対象は変更不可', $$select accounting.update_account(id,name,category,is_cash,true,is_disabled)
+  from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.throws('code科目: 使用停止不可', $$select accounting.update_account(id,name,category,is_cash,is_reconcilable,true)
+  from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.throws('code科目: nullでも変更不可', $$select accounting.update_account(id,name,category,is_cash,is_reconcilable,null)
+  from accounting.accounts where code = 'bank_1'$$, '23514');
+select tests.eq('初期科目はすべてcodeを持つ', 'select count(*) from accounting.accounts where code is not null', 46);
+select tests.eq('追加した科目はcodeなし', $$select count(*) from accounting.accounts where name = 'テスト科目2' and code is null$$, 1);
+
+-- 取引先の紐付け
+select tests.throws('事業者に会員は紐付け不可', $$select accounting.create_partner('架空X','business','{}',
+  (select id from accounting.members limit 1))$$, '23514');
+select tests.throws('事業者に利用者は紐付け不可', $$select accounting.create_partner('架空X','business','{}',null,tests.uid('viewer'))$$, '23514');
+select tests.throws('同じ会員は1件まで', $$select accounting.create_partner('架空X','individual','{}',
+  (select id from accounting.members limit 1))$$, '23505');
+select tests.throws('同じ利用者は1件まで', $$select accounting.create_partner('架空X','individual','{}',null,tests.uid('submitter'))$$, '23505');
+select tests.lives('紐付けなしの個人は複数可', $$select accounting.create_partner(n,'individual') from unnest(array['架空Y','架空Z']) n$$);
+
+-- 年度の連続(2027は作成済み)
+select tests.throws('離れた後の年度は不可', 'select accounting.create_fiscal_year(2029)', '23514');
+select tests.throws('離れた前の年度は不可', 'select accounting.create_fiscal_year(2025)', '23514');
+select tests.lives('次の年度', 'select accounting.create_fiscal_year(2028)');
+select tests.lives('前の年度', 'select accounting.create_fiscal_year(2026)');
 reset role;
 
 -- 会計以外はマスタを書けない
@@ -70,18 +104,24 @@ end $$;
 
 -- 利用者管理
 select tests.login('admin', 'aal1'); set role authenticated;
-select tests.throws('aal1管理者: 権限変更不可', $$select accounting.set_user_permissions(tests.uid('norole'),'{viewer}',false)$$);
+select tests.throws('aal1管理者: 権限変更不可', $$select accounting.set_user_roles(tests.uid('norole'),'{viewer}')$$);
 reset role;
 select tests.login('admin'); set role authenticated;
-select tests.throws('自分の権限は変更不可', $$select accounting.set_user_permissions(tests.uid('admin'),'{accountant}',true)$$);
-select tests.throws('自分の利用停止は不可', $$select accounting.set_user_active(tests.uid('admin'),false)$$);
-select tests.throws('不正な権限名', $$select accounting.set_user_permissions(tests.uid('norole'),'{owner}',false)$$, '23514');
-select tests.throws('権限の指定なし', $$select accounting.set_user_permissions(tests.uid('norole'),null,false)$$, '22004');
-select tests.lives('管理者: 権限付与', $$select accounting.set_user_permissions(tests.uid('norole'),'{viewer,submitter,viewer}',false)$$);
+select tests.throws('自分の権限は変更不可', $$select accounting.set_user_roles(tests.uid('admin'),'{accountant}')$$);
+select tests.throws('自分の管理者フラグは変更不可', $$select public.set_user_admin(tests.uid('admin'),false)$$);
+select tests.throws('自分の利用停止は不可', $$select public.set_user_active(tests.uid('admin'),false)$$);
+select tests.throws('不正な権限名', $$select accounting.set_user_roles(tests.uid('norole'),'{owner}')$$, '23514');
+select tests.throws('権限の指定なし', $$select accounting.set_user_roles(tests.uid('norole'),null)$$, '22004');
+select tests.throws('存在しない利用者の権限', $$select accounting.set_user_roles(gen_random_uuid(),'{viewer}')$$, 'P0002');
+select tests.throws('存在しない利用者の管理者フラグ', $$select public.set_user_admin(gen_random_uuid(),true)$$, 'P0002');
+select tests.lives('管理者: 管理者フラグを付ける', $$select public.set_user_admin(tests.uid('norole'),true)$$);
+select tests.eq('管理者は3人', 'select count(*) from public.profiles where is_admin', 3);
+select tests.lives('管理者: 管理者フラグを外す', $$select public.set_user_admin(tests.uid('norole'),false)$$);
+select tests.lives('管理者: 権限付与', $$select accounting.set_user_roles(tests.uid('norole'),'{viewer,submitter,viewer}')$$);
 select tests.eq('付与された権限は2件', $$select count(*) from accounting.member_roles where user_id = tests.uid('norole')$$, 2);
-select tests.lives('管理者: 権限を外す', $$select accounting.set_user_permissions(tests.uid('norole'),'{}',false)$$);
+select tests.lives('管理者: 権限を外す', $$select accounting.set_user_roles(tests.uid('norole'),'{}')$$);
 select tests.eq('権限は0件', $$select count(*) from accounting.member_roles where user_id = tests.uid('norole')$$, 0);
-select tests.lives('管理者: 利用停止', $$select accounting.set_user_active(tests.uid('viewer'),false)$$);
+select tests.lives('管理者: 利用停止', $$select public.set_user_active(tests.uid('viewer'),false)$$);
 reset role;
 select tests.login('viewer'); set role authenticated;
 select tests.eq('停止後は参照できない', 'select count(*) from accounting.accounts', 0);
