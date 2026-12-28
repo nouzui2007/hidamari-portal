@@ -434,6 +434,23 @@ describe('前回値と収支の切替', () => {
     expect(selected('事業区分')).toBe('');
   });
 
+  it('登録に成功した後で前回値が届いても、次の入力は空のまま', async () => {
+    const slow = heldResponse([{ id: 1, journal_lines: [{ line_no: 1, account_id: 10, business_category: 'common' }] }]);
+    const { user } = await login({
+      handle: (c) => (c.params.has('journal_lines.partner_id') ? slow.response : undefined),
+    });
+    await fill(user);
+    await user.selectOptions(screen.getByLabelText('取引先'), '架空商店');
+    await register(user);
+    await screen.findByText('登録しました。');
+    await act(async () => {
+      slow.release();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(selected('科目')).toBe('');
+    expect(selected('事業区分')).toBe('');
+  });
+
   const history = (id: number, partnerId: number, account: number, category: string) =>
     entry(id, { journal_lines: [line(account, 100, partnerId, category)] });
   const choosePartner = (user: User, name: string) => user.selectOptions(screen.getByLabelText('取引先'), name);
@@ -535,6 +552,71 @@ describe('認証切れ・通信', () => {
       expect(await screen.findByText(/ログインし直してください。$/)).toBeTruthy();
       expect(screen.getByText(checkNote)).toBeTruthy();
     }
+  });
+
+  const resendNote = /前の送信が登録されている可能性があります。この画面のまま/;
+
+  it.each<[string, () => Response, string]>([
+    ['500', () => json({ message: 'error' }, 500), '重複の確認ができませんでした'],
+    ['コード付きの時間切れ', () => json({ code: '57014', message: 'statement timeout' }, 500), '重複の確認ができませんでした'],
+  ])('結果不明の送信の後に重複確認が%sでも、注意が残る', async (_, respond, message) => {
+    let sent = false;
+    const { user } = await login({
+      handle: (c) => {
+        if (isCreate(c)) {
+          sent = true;
+          throw new TypeError('Failed to fetch');
+        }
+        return sent && c.params.has('entry_date') ? respond() : undefined;
+      },
+    });
+    await fill(user);
+    await register(user);
+    await screen.findByText(/登録できたかどうか分かりません/);
+    await register(user);
+    expect(await screen.findByText(new RegExp(message))).toBeTruthy();
+    expect(screen.getByText(resendNote)).toBeTruthy();
+  });
+
+  it('結果不明の送信の後の登録の時間切れ(57014)でも、注意が残る', async () => {
+    let sent = 0;
+    const { user } = await login({
+      handle: (c) => {
+        if (!isCreate(c)) return undefined;
+        if (++sent === 1) throw new TypeError('Failed to fetch');
+        return json({ code: '57014', message: 'statement timeout' }, 500);
+      },
+    });
+    await fill(user);
+    await register(user);
+    await screen.findByText(/登録できたかどうか分かりません/);
+    await register(user);
+    expect(await screen.findByText(/エラーコード: 57014/)).toBeTruthy();
+    expect(screen.getByText(resendNote)).toBeTruthy();
+  });
+
+  it('結果不明の送信の後の入力エラーでも、注意が残る。送信がなければ出ない', async () => {
+    const { user } = await login({
+      handle: (c) => {
+        if (isCreate(c)) throw new TypeError('Failed to fetch');
+        return undefined;
+      },
+    });
+    await fill(user);
+    await user.clear(screen.getByLabelText('金額(円)'));
+    await register(user);
+    expect(await screen.findByText(/1行目: 金額は/)).toBeTruthy();
+    expect(screen.queryByText(resendNote)).toBeNull();
+
+    await user.type(screen.getByLabelText('金額(円)'), '1200');
+    await register(user);
+    await screen.findByText(/登録できたかどうか分かりません/);
+    // 通信失敗の文言にある注意を、重ねて出さない
+    expect(screen.queryByText(resendNote)).toBeNull();
+    await user.clear(screen.getByLabelText('金額(円)'));
+    await register(user);
+    expect(await screen.findByText(/1行目: 金額は/)).toBeTruthy();
+    expect(screen.getByText(resendNote)).toBeTruthy();
   });
 
   it('結果不明の送信が解決した後の認証エラーには、注意を添えない', async () => {

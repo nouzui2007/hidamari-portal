@@ -45,8 +45,6 @@ const CHECK_AFTER_LOGIN =
   '前の送信が登録されている可能性があります。ログインし直した後、登録済みかどうかを確認してから入力してください。';
 
 function errorMessage(error: ApiError): string {
-  const auth = authMessage(error);
-  if (auth) return auth;
   // コードがないのは通信の失敗や時間切れ。DB側で登録された可能性がある
   if (!error.code)
     return `通信に失敗しました。登録できたかどうか分かりません。${RESEND_NOTE}`;
@@ -148,9 +146,16 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     uncertainRef.current = false;
   }
 
-  /** 認証や権限のエラーの案内。結果不明の送信があれば、二重登録の注意を残す */
-  function authMessages(auth: string): string[] {
-    return uncertainRef.current ? [auth, CHECK_AFTER_LOGIN] : [auth];
+  /** エラーはすべてここから表示する。結果不明の送信があれば、二重登録の注意を残す */
+  function showError(messages: string[], error?: unknown) {
+    const auth = authMessage(error);
+    const shown = auth ? [auth] : messages;
+    if (uncertainRef.current) {
+      if (auth) shown.push(CHECK_AFTER_LOGIN);
+      else if (!shown.some((m) => m.includes(RESEND_NOTE)))
+        shown.push(`前の送信が登録されている可能性があります。${RESEND_NOTE}`);
+    }
+    setNotice({ kind: 'error', messages: shown });
   }
 
   function reset(keepHeader: boolean) {
@@ -169,13 +174,15 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     } catch (error) {
       // ここに来るのは同じキーの伝票があるときなので、前の送信は結果不明だったことになる
       uncertainRef.current = true;
+      // 状況の説明は認証のエラーでも残すので、showError を通さない
+      const situation =
+        '前の送信で登録されている可能性がありますが、保存された内容を確認できませんでした。今の入力内容が保存されたとは限りません。';
       const auth = authMessage(error);
       setNotice({
         kind: 'error',
-        messages: [
-          '前の送信で登録されている可能性がありますが、保存された内容を確認できませんでした。今の入力内容が保存されたとは限りません。',
-          ...(auth ? authMessages(auth) : [`通信を確かめてください。${RESEND_NOTE}`]),
-        ],
+        messages: auth
+          ? [situation, auth, CHECK_AFTER_LOGIN]
+          : [situation, `通信を確かめてください。${RESEND_NOTE}`],
       });
       return true;
     }
@@ -199,8 +206,7 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     // 23505 は、同じキーの伝票がすでにある場合
     if (error.code === '23505' && (await resolveSaved(pending))) return;
     if (!error.code) uncertainRef.current = true;
-    const auth = authMessage(error);
-    setNotice({ kind: 'error', messages: auth ? authMessages(auth) : [errorMessage(error)] });
+    showError([errorMessage(error)], error);
   }
 
   async function exclusively(action: () => Promise<void>) {
@@ -222,7 +228,7 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     const keepHeader = submitter?.getAttribute('value') === 'continue';
     const built = buildJournal(form, masters.accounts);
     if (!built.ok) {
-      setNotice({ kind: 'error', messages: built.errors });
+      showError(built.errors);
       return;
     }
     const pending: Pending = { date: form.date, lines: built.lines, keepHeader };
@@ -232,11 +238,7 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
       try {
         sameDay = await api.listSameDay(pending.date);
       } catch (error) {
-        const auth = authMessage(error);
-        setNotice({
-          kind: 'error',
-          messages: auth ? authMessages(auth) : ['通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'],
-        });
+        showError(['通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'], error);
         return;
       }
       // 自分のキーの伝票があれば、前の送信が成功している
