@@ -8,9 +8,9 @@ const FIRST_YEAR = 2024;
 
 const STATUS_LABEL: Record<FiscalYear['status'], string> = { open: '未確定', closed: '決算確定' };
 
-export function FiscalYearSection({ api, onChanged }: { api: MasterApi; onChanged: () => void }) {
+export function FiscalYearSection({ api, onChanged, onBusyChange }: SectionProps) {
   const load = useCallback(() => api.listFiscalYears(), [api]);
-  const list = useMasterList(load, onChanged);
+  const list = useMasterList(load, { onChanged, onBusyChange });
 
   return (
     <Loaded list={list}>
@@ -22,7 +22,10 @@ export function FiscalYearSection({ api, onChanged }: { api: MasterApi; onChange
         return (
           <>
             {creatable ? (
-              <button type="button" onClick={() => void list.write(() => api.createFiscalYear(next), `${next}年度を作成しました。`)}>
+              <button
+                type="button"
+                onClick={() => void list.write({ action: () => api.createFiscalYear(next), successText: `${next}年度を作成しました。` })}
+              >
                 {next}年度を作成
               </button>
             ) : (
@@ -53,4 +56,10 @@ export function FiscalYearSection({ api, onChanged }: { api: MasterApi; onChange
       }}
     </Loaded>
   );
+}
+
+export interface SectionProps {
+  api: MasterApi;
+  onChanged: () => void;
+  onBusyChange: (busy: boolean) => void;
 }

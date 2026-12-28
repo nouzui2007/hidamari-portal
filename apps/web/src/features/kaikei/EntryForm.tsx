@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { authMessage } from '../../errors';
 import { formatYen, parseAmount } from './amount';
 import type { ApiError, KaikeiApi, SavedEntry, SameDayEntry } from './api';
@@ -75,6 +75,9 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
   const uncertainRef = useRef(false);
   // 前回値の問い合わせの返事が、取引先の切替より後に届いた場合に捨てる
   const lookupRef = useRef(0);
+  // 選択肢を読み直したときに、新しい選択肢にない値を外したことを知らせる
+  const [dropped, setDropped] = useState<string[]>([]);
+  const seenMasters = useRef(masters);
 
   const income = form.type === 'income';
   const profitAccounts = masters.accounts.filter((a) => a.category === (income ? 'revenue' : 'expense'));
@@ -82,6 +85,7 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
   const total = form.lines.reduce((sum, line) => sum + (parseAmount(line.amount) ?? 0), 0);
 
   function change(update: (current: FormValues) => FormValues) {
+    setDropped([]);
     setForm(update);
     // 内容を直したら、確認やメッセージは出し直す。保存内容との食い違いは選ぶまで残す
     setNotice((current) => (current.kind === 'conflict' ? current : { kind: 'none' }));
@@ -90,6 +94,48 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
   function changeLine(key: string, patch: Partial<LineInput>) {
     change((f) => ({ ...f, lines: f.lines.map((l) => (l.key === key ? { ...l, ...patch } : l)) }));
   }
+
+  // 選択肢が変わったら、使えなくなった科目・活動・取引先・決済口座を外す(見えないまま送られるのを防ぐ)
+  useEffect(() => {
+    if (seenMasters.current === masters) return;
+    const before = seenMasters.current;
+    seenMasters.current = masters;
+    const profitIds = new Set(
+      masters.accounts.filter((a) => a.category === (form.type === 'income' ? 'revenue' : 'expense')).map((a) => String(a.id)),
+    );
+    const cashIds = new Set(masters.accounts.filter((a) => a.is_cash).map((a) => String(a.id)));
+    const activityIds = new Set(masters.activities.map((a) => String(a.id)));
+    const partnerIds = new Set(masters.partners.map((p) => String(p.id)));
+    const accountName = (id: string) => before.accounts.find((a) => String(a.id) === id)?.name ?? '不明';
+    const removed: string[] = [];
+    const lines = form.lines.map((line) => {
+      let next = line;
+      if (line.accountId && !profitIds.has(line.accountId)) {
+        removed.push(`科目「${accountName(line.accountId)}」`);
+        next = { ...next, accountId: '', autoAccount: false };
+      }
+      if (line.activityId && !activityIds.has(line.activityId)) {
+        const name = before.activities.find((a) => String(a.id) === line.activityId)?.name ?? '不明';
+        removed.push(`活動「${name}」`);
+        next = { ...next, activityId: '' };
+      }
+      return next;
+    });
+    let payment = form.payment;
+    if (payment && payment !== 'unsettled' && !cashIds.has(payment)) {
+      removed.push(`決済口座「${accountName(payment)}」`);
+      payment = '';
+    }
+    let partnerId = form.partnerId;
+    if (partnerId && !partnerIds.has(partnerId)) {
+      const name = before.partners.find((p) => String(p.id) === partnerId)?.name ?? '不明';
+      removed.push(`取引先「${name}」`);
+      partnerId = '';
+    }
+    if (removed.length === 0) return;
+    setForm({ ...form, payment, partnerId, lines });
+    setDropped(removed);
+  }, [masters, form]);
 
   async function applyLastUsed(partnerId: string, type: EntryType) {
     const request = ++lookupRef.current;
@@ -262,6 +308,11 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
       <h1>取引の登録</h1>
       <form onSubmit={submit} noValidate>
         <fieldset className="plain" disabled={busy}>
+          {dropped.length > 0 && (
+            <p role="status" className="warning">
+              使えなくなったため外しました: {dropped.join('、')}。内容を確かめてから登録してください。
+            </p>
+          )}
           <fieldset className="type">
             <legend>収支</legend>
             {(['income', 'expense'] as const).map((type) => (

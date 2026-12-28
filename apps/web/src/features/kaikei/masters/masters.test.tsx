@@ -31,6 +31,7 @@ function seed(): Store {
       { id: 6, code: 'sales', name: '売上高', category: 'revenue', is_cash: false, is_reconcilable: false, is_disabled: false },
       { id: 9, code: 'supplies', name: '消耗品費', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
       { id: 10, code: null, name: '架空の費目', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: false },
+      { id: 11, code: null, name: '停止中の費目', category: 'expense', is_cash: false, is_reconcilable: false, is_disabled: true },
     ],
     activities: [
       { id: 201, name: '架空講座', is_disabled: false },
@@ -557,5 +558,321 @@ describe('送信・エラー', () => {
     const rest = all.filter((c) => c.path.startsWith('/rest/'));
     expect(rest.length).toBeGreaterThan(0);
     expect(rest.filter((c) => !c.signal).map((c) => c.path)).toEqual([]);
+  });
+});
+
+/** 応答の本文を release() まで止める。本文は呼ばれた時点の値を使う */
+function holdResponse(body: unknown) {
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  const response = new Response(
+    new ReadableStream({
+      async start(controller) {
+        await held;
+        controller.enqueue(new TextEncoder().encode(JSON.stringify(body)));
+        controller.close();
+      },
+    }),
+    { headers: { 'Content-Type': 'application/json' } },
+  );
+  return { response, release };
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 30));
+const entryNav = () => screen.getByRole('button', { name: '取引の登録' }) as HTMLButtonElement;
+
+async function fillEntry(user: User, amount = '1200') {
+  await screen.findByRole('heading', { name: '取引の登録' });
+  await user.selectOptions(screen.getByLabelText('決済口座'), '現金');
+  await user.selectOptions(screen.getByLabelText('科目'), '消耗品費');
+  await user.type(screen.getByLabelText('金額(円)'), amount);
+  await user.selectOptions(screen.getByLabelText('事業区分'), '非収益事業');
+}
+
+describe('選択肢から外れた値', () => {
+  it('使用停止になった活動は取引の登録から外れ、外したことを知らせる。送信にも含まれない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await fillEntry(user);
+    await user.selectOptions(screen.getByLabelText('活動'), '架空講座');
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '架空講座を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動を変更しました。')).toBeTruthy();
+
+    await user.click(entryNav());
+    expect(await screen.findByText(/使えなくなったため外しました: 活動「架空講座」/)).toBeTruthy();
+    expect((screen.getByLabelText('活動') as HTMLSelectElement).value).toBe('');
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    await waitFor(() => expect(calls(fake, '/rest/v1/rpc/create_entry')).toHaveLength(1));
+    expect(bodyOf(fake, '/rest/v1/rpc/create_entry').p_lines.every((l: any) => l.activity_id === null)).toBe(true);
+  });
+
+  it('使用停止になった科目は取引の登録から外れる', async () => {
+    const { user } = await signIn();
+    await fillEntry(user);
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '消耗品費を変更' }));
+    await user.click(screen.getByLabelText('使用停止'));
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を変更しました。')).toBeTruthy();
+    await user.click(entryNav());
+    expect(await screen.findByText(/科目「消耗品費」/)).toBeTruthy();
+    expect((screen.getByLabelText('科目') as HTMLSelectElement).value).toBe('');
+  });
+});
+
+describe('保存後の読み直し', () => {
+  it('保存は成功したが一覧を読み直せないとき、成功の文言の後ろに案内を足す', async () => {
+    let failList = false;
+    const { user } = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_activity') failList = true;
+        if (failList && call.method === 'GET' && call.path === '/rest/v1/activities')
+          return json({ code: '57014', message: '架空の時間切れ' }, 500);
+        return undefined;
+      },
+    });
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '新しい講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動を追加しました。一覧を読み直せませんでした。')).toBeTruthy();
+  });
+
+  it('結果が分からない保存の後も、取引の登録の選択肢を読み直す', async () => {
+    const fake = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_activity') throw new TypeError('Failed to fetch');
+        return undefined;
+      },
+    });
+    const { user } = fake;
+    // 取引の登録の選択肢の読み直しは、科目の一覧(使用中だけ)を読む
+    const optionReads = () => fake.calls.filter((c) => c.path === '/rest/v1/accounts' && c.params.has('is_disabled')).length;
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '届いたかも');
+    const before = optionReads();
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText(/反映されたかどうか分かりません/);
+    await waitFor(() => expect(optionReads()).toBeGreaterThan(before));
+  });
+
+  it('保存中は取引の登録にも種類の切替にも移れず、結果も残る', async () => {
+    let release!: () => void;
+    const { user, ...fake } = await signIn({
+      handle: (call) => {
+        if (call.path !== '/rest/v1/rpc/create_activity') return undefined;
+        const held = holdResponse(1);
+        release = held.release;
+        return held.response;
+      },
+    });
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空の講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('保存中…');
+    expect(entryNav().disabled).toBe(true);
+    expect((screen.getByRole('button', { name: '勘定科目' }) as HTMLButtonElement).disabled).toBe(true);
+    release();
+    expect(await screen.findByText('活動を追加しました。')).toBeTruthy();
+    expect(entryNav().disabled).toBe(false);
+    expect(calls(fake, '/rest/v1/rpc/create_activity')).toHaveLength(1);
+  });
+});
+
+describe('古い一覧による上書き', () => {
+  it('開いたあとにほかで変更されていたら保存せず、開き直すよう案内する', async () => {
+    const { user, ...fake } = await signIn();
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '架空商店を変更' }));
+    // 開いている間にほかの利用者が名称を変えた
+    fake.store.partners[0]!.name = '外部で変更';
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '手元の名称');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('ほかで変更されています。開き直してください。')).toBeTruthy();
+    expect(calls(fake, '/rest/v1/rpc/update_partner')).toHaveLength(0);
+    expect(fake.store.partners[0]!.name).toBe('外部で変更');
+  });
+
+  it('「変更」を押した時点の最新の行を初期値にする', async () => {
+    const { user, store } = await signIn();
+    await openSection(user, '取引先');
+    await within(table()).findByText('架空商店');
+    store.partners[0]!.aliases = ['新しい別名'];
+    await user.click(screen.getByRole('button', { name: '架空商店を変更' }));
+    await screen.findByRole('heading', { name: '取引先の変更' });
+    expect((screen.getByLabelText('別名1') as HTMLInputElement).value).toBe('新しい別名');
+  });
+});
+
+describe('年度と結果不明', () => {
+  it('年度の重複は、すでに作成されている旨を出し、一覧を読み直す', async () => {
+    const fake = await signIn({
+      handle: (call) =>
+        call.path === '/rest/v1/rpc/create_fiscal_year'
+          ? json({ code: '23505', message: 'duplicate key value violates unique constraint "fiscal_years_year_key"' }, 409)
+          : undefined,
+    });
+    const { user } = fake;
+    await openSection(user, '会計年度');
+    await user.click(await screen.findByRole('button', { name: '2026年度を作成' }));
+    expect(await screen.findByText('その年度はすでに作成されています')).toBeTruthy();
+    expect(fake.calls.filter((c) => c.path === '/rest/v1/fiscal_years').length).toBeGreaterThan(1);
+  });
+});
+
+describe('区分の切り替えと入力の保持', () => {
+  it('区分を切り替えて戻すと、選んだ現金預金・消込対象が戻る', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '勘定科目を追加' }));
+    await user.type(screen.getByLabelText('名称'), '架空の口座');
+    await user.click(screen.getByLabelText('現金預金'));
+    await user.selectOptions(screen.getByLabelText('区分'), '負債');
+    expect((screen.getByLabelText('現金預金') as HTMLInputElement).checked).toBe(false);
+    await user.selectOptions(screen.getByLabelText('区分'), '資産');
+    expect((screen.getByLabelText('現金預金') as HTMLInputElement).checked).toBe(true);
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を追加しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/create_account')).toMatchObject({ p_category: 'asset', p_is_cash: true });
+  });
+});
+
+describe('変更で保たれる項目', () => {
+  it('取引先の名称を変えても別名を消さない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '取引先');
+    await user.click(await screen.findByRole('button', { name: '架空商店を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '架空商店B');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('取引先を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_partner')).toMatchObject({ p_name: '架空商店B', p_aliases: ['カクウ商店'] });
+  });
+
+  it('科目の名称を変えても、現金預金・消込対象・使用停止を消さない', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '普通預金(口座1)を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '普通預金(口座1)B');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('勘定科目を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_account')).toMatchObject({
+      p_id: 2,
+      p_is_cash: true,
+      p_is_reconcilable: false,
+      p_is_disabled: false,
+    });
+
+    await user.click(await screen.findByRole('button', { name: '停止中の費目を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '停止中の費目B');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('勘定科目を変更しました。');
+    expect(bodyOf(fake, '/rest/v1/rpc/update_account')).toMatchObject({ p_id: 11, p_is_disabled: true });
+  });
+
+  it('停止中の活動の名称を変えても停止は残る', async () => {
+    const fake = await signIn();
+    const { user } = fake;
+    await openSection(user, '活動');
+    await user.click(await screen.findByRole('button', { name: '旧講座を変更' }));
+    await user.clear(screen.getByLabelText('名称'));
+    await user.type(screen.getByLabelText('名称'), '旧講座B');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('活動を変更しました。')).toBeTruthy();
+    expect(bodyOf(fake, '/rest/v1/rpc/update_activity')).toEqual({ p_id: 202, p_name: '旧講座B', p_is_disabled: true });
+  });
+});
+
+describe('結果不明の取引の再送', () => {
+  it('結果不明のあとでマスタ管理に行き、戻って再送しても同じ一意キーを使う', async () => {
+    let first = true;
+    const fake = await signIn({
+      handle: (call) => {
+        if (call.path === '/rest/v1/rpc/create_entry' && first) {
+          first = false;
+          throw new TypeError('Failed to fetch');
+        }
+        return undefined;
+      },
+    });
+    const { user } = fake;
+    await fillEntry(user);
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    await screen.findByText(/登録できたかどうか分かりません/);
+    await openSection(user, '取引先');
+    await screen.findByRole('heading', { name: 'マスタ管理' });
+    await user.click(entryNav());
+    await user.click(screen.getByRole('button', { name: '登録' }));
+    await waitFor(() => expect(calls(fake, '/rest/v1/rpc/create_entry')).toHaveLength(2));
+    const keys = calls(fake, '/rest/v1/rpc/create_entry').map((c) => c.body.p_key);
+    expect(keys[1]).toBe(keys[0]);
+  });
+});
+
+describe('選択肢の再取得', () => {
+  it('読み直しに失敗したら、再取得のボタンで取り直せる', async () => {
+    let failAccounts = false;
+    const { user } = await signIn({
+      handle: (call) =>
+        failAccounts && call.method === 'GET' && call.path === '/rest/v1/accounts' && call.params.has('is_disabled')
+          ? json({ code: '57014', message: '架空の時間切れ' }, 500)
+          : undefined,
+    });
+    await fillEntry(user);
+    await openSection(user, '活動');
+    failAccounts = true;
+    await user.click(await screen.findByRole('button', { name: '活動を追加' }));
+    await user.type(screen.getByLabelText('名称'), '別の講座');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('活動を追加しました。');
+    expect(await screen.findByText('取引の登録の選択肢を更新できませんでした。')).toBeTruthy();
+    failAccounts = false;
+    await user.click(screen.getByRole('button', { name: '選択肢を再取得' }));
+    await waitFor(() => expect(screen.queryByText('取引の登録の選択肢を更新できませんでした。')).toBeNull());
+    expect((screen.getByLabelText('決済口座') as HTMLSelectElement).value).toBe('1');
+  });
+
+  it('遅れて届いた古い読み直しの応答は、新しい応答を上書きしない', async () => {
+    let holdNext = false;
+    let release: (() => void) | undefined;
+    const { user, store } = await signIn({
+      handle: (call) => {
+        if (holdNext && call.method === 'GET' && call.path === '/rest/v1/accounts' && call.params.has('is_disabled')) {
+          holdNext = false;
+          const held = holdResponse(store.accounts.filter((a) => !a.is_disabled));
+          release = held.release;
+          return held.response;
+        }
+        return undefined;
+      },
+    });
+    holdNext = true;
+    await openSection(user, '勘定科目');
+    await user.click(await screen.findByRole('button', { name: '勘定科目を追加' }));
+    await user.type(screen.getByLabelText('名称'), 'Aの科目');
+    await user.selectOptions(screen.getByLabelText('区分'), '費用');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await screen.findByText('Aの科目');
+    await user.click(screen.getByRole('button', { name: '勘定科目を追加' }));
+    await user.type(screen.getByLabelText('名称'), 'Bの科目');
+    await user.selectOptions(screen.getByLabelText('区分'), '費用');
+    await user.click(screen.getByRole('button', { name: '保存' }));
+    await within(table()).findByText('Bの科目');
+    release!();
+    await pause();
+    await user.click(entryNav());
+    const options = within(screen.getByLabelText('科目')).getAllByRole('option').map((o) => o.textContent);
+    expect(options).toContain('Bの科目');
   });
 });

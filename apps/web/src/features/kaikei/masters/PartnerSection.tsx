@@ -1,6 +1,7 @@
-import { useCallback, useState, type FormEvent } from 'react';
-import type { MasterApi, MasterPartner, PartnerInput, UserName } from '../masterApi';
-import { Loaded, useMasterList } from './masterUi';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
+import type { MasterPartner, PartnerInput, UserName } from '../masterApi';
+import { Loaded, useMasterList, type Editing } from './masterUi';
+import type { SectionProps } from './FiscalYearSection';
 
 interface PartnerData {
   partners: MasterPartner[];
@@ -144,7 +145,7 @@ function PartnerEditor({
   );
 }
 
-export function PartnerSection({ api, onChanged }: { api: MasterApi; onChanged: () => void }) {
+export function PartnerSection({ api, onChanged, onBusyChange }: SectionProps) {
   const load = useCallback(
     async (): Promise<PartnerData> => {
       const [partners, users] = await Promise.all([api.listPartners(), api.listUserNames()]);
@@ -152,17 +153,27 @@ export function PartnerSection({ api, onChanged }: { api: MasterApi; onChanged: 
     },
     [api],
   );
-  const list = useMasterList(load, onChanged);
-  // null は追加、IDは変更
-  const [editing, setEditing] = useState<{ id: number | null } | null>(null);
+  const list = useMasterList(load, { onChanged, onBusyChange });
+  const [editing, setEditing] = useState<Editing<MasterPartner> | null>(null);
   const [query, setQuery] = useState('');
+  const serial = useRef(0);
 
-  async function save(id: number | null, input: PartnerInput) {
-    const ok =
-      id === null
-        ? await list.write(() => api.createPartner(input), '取引先を追加しました。')
-        : await list.write(() => api.updatePartner(id, input), '取引先を変更しました。');
-    if (ok) setEditing(null);
+  async function openRow(id: number) {
+    const rows = await list.fetchFresh(() => api.listPartners());
+    if (!rows) return;
+    const row = rows.find((r) => r.id === id);
+    if (!row) return list.setNotice({ kind: 'error', text: '対象が見つかりません。一覧を読み直してください。' });
+    setEditing({ id, row, key: ++serial.current });
+  }
+
+  async function save(current: Editing<MasterPartner>, input: PartnerInput) {
+    const id = current.id;
+    const outcome = await list.write({
+      guard: id !== null && current.row ? { fetchRows: () => api.listPartners(), row: current.row } : undefined,
+      action: () => (id === null ? api.createPartner(input) : api.updatePartner(id, input)),
+      successText: id === null ? '取引先を追加しました。' : '取引先を変更しました。',
+    });
+    if (outcome === 'saved' || outcome === 'stale') setEditing(null);
   }
 
   return (
@@ -170,21 +181,20 @@ export function PartnerSection({ api, onChanged }: { api: MasterApi; onChanged: 
       {({ partners, users }) => {
         const q = query.trim();
         const shown = q === '' ? partners : partners.filter((p) => p.name.includes(q) || p.aliases.some((a) => a.includes(q)));
-        const target = editing?.id == null ? null : partners.find((p) => p.id === editing.id) ?? null;
         // 利用者は1人1件まで紐付く。ほかの取引先に紐付いている利用者は選べないようにする
         const taken = new Set(partners.filter((p) => p.id !== (editing?.id ?? -1)).map((p) => p.profile_id));
         const userName = new Map(users.map((u) => [u.id, u.display_name]));
         return (
           <>
-            <button type="button" onClick={() => setEditing({ id: null })}>
+            <button type="button" onClick={() => setEditing({ id: null, row: null, key: ++serial.current })}>
               取引先を追加
             </button>
-            {editing && (editing.id === null || target) && (
+            {editing && (editing.id === null || editing.row) && (
               <PartnerEditor
-                key={editing.id ?? 'new'}
-                initial={target}
+                key={editing.key}
+                initial={editing.row}
                 users={users.filter((u) => !taken.has(u.id))}
-                onSave={(input) => void save(editing.id, input)}
+                onSave={(input) => void save(editing, input)}
                 onCancel={() => setEditing(null)}
               />
             )}
@@ -221,7 +231,7 @@ export function PartnerSection({ api, onChanged }: { api: MasterApi; onChanged: 
                         type="button"
                         className="secondary"
                         aria-label={`${p.name}を変更`}
-                        onClick={() => setEditing({ id: p.id })}
+                        onClick={() => void openRow(p.id)}
                       >
                         変更
                       </button>

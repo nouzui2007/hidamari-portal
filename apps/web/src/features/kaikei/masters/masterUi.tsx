@@ -5,6 +5,11 @@ import type { ApiError } from '../api';
 
 export type Notice = { kind: 'success'; text: string } | { kind: 'error'; text: string };
 
+/** 書き込みの結果。stale は保存前の確認で、ほかで変更されていたこと */
+export type Outcome = 'saved' | 'failed' | 'stale' | 'busy';
+
+export const STALE_TEXT = 'ほかで変更されています。開き直してください。';
+
 /** DB関数の失敗を利用者向けの日本語にする。内部の英語の文言は出さない */
 export function masterErrorMessage(error: ApiError): string {
   const auth = authMessage(error);
@@ -12,41 +17,56 @@ export function masterErrorMessage(error: ApiError): string {
   // コードがないのは通信の失敗や時間切れ。DB側で反映された可能性がある
   if (!error.code) return '通信に失敗しました。反映されたかどうか分かりません。一覧を読み直して確認してください。';
   if (error.code === '23505') {
-    return error.message.includes('partners_profile_id_key')
-      ? 'この利用者は、ほかの取引先にすでに紐付いています。'
-      : '同じ名称がすでにあります';
+    if (error.message.includes('partners_profile_id_key')) return 'この利用者は、ほかの取引先にすでに紐付いています。';
+    if (error.message.includes('fiscal_years_year_key')) return 'その年度はすでに作成されています';
+    return '同じ名称がすでにあります';
   }
   if (/[぀-ヿ一-鿿]/.test(error.message)) return error.message;
   return `保存できませんでした(エラーコード: ${error.code})。`;
 }
 
+export interface WriteArgs<T extends { id: number }> {
+  /** 保存の直前に最新の行を取り直し、開いたときの行と違えば保存しない */
+  guard?: { fetchRows: () => Promise<T[]>; row: T };
+  action: () => Promise<ApiError | null>;
+  successText: string;
+}
+
 export interface MasterList<R> {
   state: { kind: 'loading' } | { kind: 'error'; message: string } | { kind: 'ready'; data: R };
   notice: Notice | null;
+  setNotice: (notice: Notice | null) => void;
   busy: boolean;
-  reload: () => Promise<void>;
-  /** 書き込みを1件ずつ行う。成功したら一覧を読み直し、取引の登録の選択肢も更新する */
-  write: (action: () => Promise<ApiError | null>, successText: string) => Promise<boolean>;
+  /** 一覧を読み直す。失敗は戻り値で返す(表示は呼び出し側が決める) */
+  reload: () => Promise<boolean>;
+  /** 画面の操作のための最新の取得。失敗なら案内を出して null */
+  fetchFresh: <T>(fetch: () => Promise<T>) => Promise<T | null>;
+  write: <T extends { id: number }>(args: WriteArgs<T>) => Promise<Outcome>;
 }
 
-/** 一覧の読み込みと書き込みの状態。送信中の二重送信を防ぐ */
-export function useMasterList<R>(load: () => Promise<R>, onChanged: () => void): MasterList<R> {
+interface Options {
+  onChanged: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}
+
+/** 一覧の読み込みと書き込みの状態。送信中は二重に送らず、親にも知らせる */
+export function useMasterList<R>(load: () => Promise<R>, { onChanged, onBusyChange }: Options): MasterList<R> {
   const [state, setState] = useState<MasterList<R>['state']>({ kind: 'loading' });
   const [notice, setNotice] = useState<Notice | null>(null);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const loadedRef = useRef(false);
 
-  const reload = useCallback(async () => {
+  const reload = useCallback(async (): Promise<boolean> => {
     try {
       const data = await load();
       loadedRef.current = true;
       setState({ kind: 'ready', data });
+      return true;
     } catch (error) {
-      const message = authMessage(error) ?? '一覧を読み込めませんでした。';
-      // 読み込み済みの一覧は残し、読み直しに失敗したことだけ知らせる
-      if (loadedRef.current) setNotice({ kind: 'error', text: `${message}表示は前の内容です。` });
-      else setState({ kind: 'error', message });
+      // 読み込み済みの一覧は残す。読み込めなかったことは戻り値で呼び出し側に任せる
+      if (!loadedRef.current) setState({ kind: 'error', message: authMessage(error) ?? '一覧を読み込めませんでした。' });
+      return false;
     }
   }, [load]);
 
@@ -54,32 +74,56 @@ export function useMasterList<R>(load: () => Promise<R>, onChanged: () => void):
     void reload();
   }, [reload]);
 
+  const fetchFresh = useCallback(async <T,>(fetch: () => Promise<T>): Promise<T | null> => {
+    try {
+      return await fetch();
+    } catch (error) {
+      setNotice({ kind: 'error', text: authMessage(error) ?? '最新の内容を取得できませんでした。保存していません。' });
+      return null;
+    }
+  }, []);
+
   const write = useCallback(
-    async (action: () => Promise<ApiError | null>, successText: string): Promise<boolean> => {
-      if (busyRef.current) return false;
+    async <T extends { id: number }>({ guard, action, successText }: WriteArgs<T>): Promise<Outcome> => {
+      if (busyRef.current) return 'busy';
       busyRef.current = true;
       setBusy(true);
+      onBusyChange?.(true);
       try {
+        if (guard) {
+          const rows = await fetchFresh(guard.fetchRows);
+          if (!rows) return 'failed';
+          const current = rows.find((r) => r.id === guard.row.id);
+          if (!current || JSON.stringify(current) !== JSON.stringify(guard.row)) {
+            const reloaded = await reload();
+            setNotice({ kind: 'error', text: reloaded ? STALE_TEXT : `${STALE_TEXT}一覧を読み直せませんでした。` });
+            return 'stale';
+          }
+        }
         const error = await action();
         if (error) {
-          setNotice({ kind: 'error', text: masterErrorMessage(error) });
-          // 結果が分からないときは、反映されたかを一覧で確かめられるようにする
-          if (!error.code) await reload();
-          return false;
+          const text = masterErrorMessage(error);
+          // 失敗のときも一覧を読み直す(年度の重複など、画面の表示と食い違うことがあるため)
+          const reloaded = await reload();
+          setNotice({ kind: 'error', text: reloaded ? text : `${text}一覧を読み直せませんでした。` });
+          // 結果が分からないときは、取引の登録の選択肢も読み直して反映を確かめる
+          if (!error.code) onChanged();
+          return 'failed';
         }
-        setNotice({ kind: 'success', text: successText });
-        await reload();
+        const reloaded = await reload();
         onChanged();
-        return true;
+        setNotice({ kind: 'success', text: reloaded ? successText : `${successText}一覧を読み直せませんでした。` });
+        return 'saved';
       } finally {
         busyRef.current = false;
         setBusy(false);
+        onBusyChange?.(false);
       }
     },
-    [reload, onChanged],
+    [fetchFresh, reload, onChanged, onBusyChange],
   );
 
-  return { state, notice, busy, reload, write };
+  return { state, notice, setNotice, busy, reload, fetchFresh, write };
 }
 
 function MasterNotice({ notice }: { notice: Notice | null }) {
@@ -117,6 +161,13 @@ export function Loaded<R>({ list, children }: { list: MasterList<R>; children: (
       </fieldset>
     </>
   );
+}
+
+/** 開いている編集。key は開き直すたびに変わり、入力の初期値を作り直す */
+export interface Editing<T> {
+  id: number | null;
+  row: T | null;
+  key: number;
 }
 
 /** 名称だけを持つ科目・活動・助成金の追加と変更の入力欄 */

@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { authMessage } from '../../errors';
 import { createKaikeiApi } from './api';
 import { EntryForm } from './EntryForm';
@@ -16,6 +16,10 @@ export function KaikeiScreen({ client, userId }: { client: SupabaseClient; userI
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [view, setView] = useState<View>('entry');
   const [refreshError, setRefreshError] = useState<string | null>(null);
+  // マスタの保存中。保存の結果を見失わないよう、画面の切替を止める
+  const [saving, setSaving] = useState(false);
+  // 新しい読み込みが始まったら、古い読み込みの応答は捨てる
+  const refreshSeq = useRef(0);
 
   const load = useCallback(async () => {
     setState({ kind: 'loading' });
@@ -30,12 +34,16 @@ export function KaikeiScreen({ client, userId }: { client: SupabaseClient; userI
 
   // マスタを変えた後に選択肢を読み直す。失敗しても取引の登録の入力は残す(画面を作り直さない)
   const refreshMasters = useCallback(async () => {
+    const seq = ++refreshSeq.current;
     try {
       const masters = await api.loadMasters();
+      if (seq !== refreshSeq.current) return;
       setRefreshError(null);
       setState((current) => (current.kind === 'ready' ? { kind: 'ready', masters } : current));
     } catch (error) {
-      setRefreshError(authMessage(error) ?? '取引の登録の選択肢を更新できませんでした。画面を読み直してください。');
+      if (seq !== refreshSeq.current) return;
+      // 再読み込みすると入力と一意キーが失われるため、選択肢だけを取り直す
+      setRefreshError(authMessage(error) ?? '取引の登録の選択肢を更新できませんでした。');
     }
   }, [api]);
 
@@ -65,6 +73,7 @@ export function KaikeiScreen({ client, userId }: { client: SupabaseClient; userI
             type="button"
             className={view === key ? undefined : 'secondary'}
             aria-pressed={view === key}
+            disabled={saving}
             onClick={() => setView(key)}
           >
             {key === 'entry' ? '取引の登録' : 'マスタ管理'}
@@ -72,14 +81,24 @@ export function KaikeiScreen({ client, userId }: { client: SupabaseClient; userI
         ))}
       </nav>
       {refreshError && (
-        <p role="alert" className="error">
-          {refreshError}
-        </p>
+        <div role="alert" className="error">
+          <p>{refreshError}</p>
+          <button type="button" onClick={() => void refreshMasters()}>
+            選択肢を再取得
+          </button>
+        </div>
       )}
       <div hidden={view !== 'entry'}>
         <EntryForm api={api} masters={state.masters} />
       </div>
-      {view === 'masters' && <MastersScreen api={masterApi} onChanged={() => void refreshMasters()} />}
+      {view === 'masters' && (
+        <MastersScreen
+          api={masterApi}
+          onChanged={() => void refreshMasters()}
+          saving={saving}
+          onSavingChange={setSaving}
+        />
+      )}
     </>
   );
 }

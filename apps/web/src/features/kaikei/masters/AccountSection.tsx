@@ -1,6 +1,7 @@
-import { useCallback, useState, type FormEvent } from 'react';
-import type { AccountCategory, AccountInput, MasterAccount, MasterApi } from '../masterApi';
-import { Loaded, useMasterList } from './masterUi';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
+import type { AccountCategory, AccountInput, MasterAccount } from '../masterApi';
+import { Loaded, useMasterList, type Editing } from './masterUi';
+import type { SectionProps } from './FiscalYearSection';
 
 /** DB関数 update_account が使用停止を拒否する初期科目。画面も停止の操作を出さない */
 const NON_DISABLEABLE_CODES = [
@@ -28,8 +29,11 @@ interface Draft extends AccountInput {
   is_disabled: boolean;
 }
 
-/** 区分に合わない現金預金・消込対象の指定を外す(DBの制約と同じ) */
-function applyRules(draft: Draft): Draft {
+/**
+ * 入力の値(利用者が選んだ値)を保つ。区分に合わない現金預金・消込対象は、
+ * 表示と保存のときだけ外す。区分を戻せば、選んだ値が戻る。
+ */
+function effective(draft: Draft): Draft {
   const asset = draft.category === 'asset';
   const isCash = asset && draft.is_cash;
   const reconcilable = (asset || draft.category === 'liability') && draft.is_reconcilable && !isCash;
@@ -61,11 +65,12 @@ function AccountEditor({
   // 初期科目は区分・現金預金・消込対象を変えられない
   const coded = initial?.code != null;
   const canDisable = initial !== null && !(initial.code !== null && NON_DISABLEABLE_CODES.includes(initial.code));
-  const asset = draft.category === 'asset';
+  const shown = effective(draft);
+  const asset = shown.category === 'asset';
   const categories = initial?.category === 'net_asset' ? [...NEW_CATEGORIES, 'net_asset' as const] : NEW_CATEGORIES;
 
   function update(patch: Partial<Draft>) {
-    setDraft((d) => applyRules({ ...d, ...patch }));
+    setDraft((d) => ({ ...d, ...patch }));
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -73,7 +78,7 @@ function AccountEditor({
     const name = draft.name.trim();
     if (name === '') return setError('名称を入力してください。');
     setError(null);
-    onSave({ ...draft, name });
+    onSave({ ...effective(draft), name });
   }
 
   return (
@@ -86,7 +91,7 @@ function AccountEditor({
       <label>
         区分
         <select
-          value={draft.category}
+          value={shown.category}
           disabled={coded}
           onChange={(e) => update({ category: e.target.value as AccountCategory })}
         >
@@ -100,7 +105,7 @@ function AccountEditor({
       <label className="check">
         <input
           type="checkbox"
-          checked={draft.is_cash}
+          checked={shown.is_cash}
           disabled={coded || !asset}
           onChange={(e) => update({ is_cash: e.target.checked })}
         />
@@ -109,8 +114,8 @@ function AccountEditor({
       <label className="check">
         <input
           type="checkbox"
-          checked={draft.is_reconcilable}
-          disabled={coded || draft.is_cash || !(asset || draft.category === 'liability')}
+          checked={shown.is_reconcilable}
+          disabled={coded || shown.is_cash || !(asset || shown.category === 'liability')}
           onChange={(e) => update({ is_reconcilable: e.target.checked })}
         />
         消込対象(取引先が必須)
@@ -138,81 +143,95 @@ function AccountEditor({
   );
 }
 
-export function AccountSection({ api, onChanged }: { api: MasterApi; onChanged: () => void }) {
+export function AccountSection({ api, onChanged, onBusyChange }: SectionProps) {
   const load = useCallback(() => api.listAccounts(), [api]);
-  const list = useMasterList(load, onChanged);
-  // null は追加、IDは変更
-  const [editing, setEditing] = useState<{ id: number | null } | null>(null);
+  const list = useMasterList(load, { onChanged, onBusyChange });
+  const [editing, setEditing] = useState<Editing<MasterAccount> | null>(null);
+  const serial = useRef(0);
 
-  async function save(id: number | null, draft: Draft) {
+  async function openRow(id: number) {
+    // 開くたびに最新の行を取り直し、古い一覧の値を初期値にしない
+    const rows = await list.fetchFresh(() => api.listAccounts());
+    if (!rows) return;
+    const row = rows.find((r) => r.id === id);
+    if (!row) return list.setNotice({ kind: 'error', text: '対象が見つかりません。一覧を読み直してください。' });
+    setEditing({ id, row, key: ++serial.current });
+  }
+
+  async function save(current: Editing<MasterAccount>, draft: Draft) {
     const input: AccountInput = {
       name: draft.name,
       category: draft.category,
       is_cash: draft.is_cash,
       is_reconcilable: draft.is_reconcilable,
     };
-    const ok =
-      id === null
-        ? await list.write(() => api.createAccount(input), '勘定科目を追加しました。')
-        : await list.write(() => api.updateAccount(id, { ...input, is_disabled: draft.is_disabled }), '勘定科目を変更しました。');
-    if (ok) setEditing(null);
+    const id = current.id;
+    const outcome = await list.write({
+      guard: id !== null && current.row ? { fetchRows: () => api.listAccounts(), row: current.row } : undefined,
+      action: () =>
+        id === null
+          ? api.createAccount(input)
+          : api.updateAccount(id, { ...input, is_disabled: draft.is_disabled }),
+      successText: id === null ? '勘定科目を追加しました。' : '勘定科目を変更しました。',
+    });
+    if (outcome === 'saved' || outcome === 'stale') setEditing(null);
   }
 
   return (
     <Loaded list={list}>
-      {(accounts) => {
-        const target = editing === null ? null : editing.id === null ? null : accounts.find((a) => a.id === editing.id) ?? null;
-        return (
-          <>
-            <button type="button" onClick={() => setEditing({ id: null })}>
-              勘定科目を追加
-            </button>
-            {editing && (editing.id === null || target) && (
-              <AccountEditor
-                key={editing.id ?? 'new'}
-                initial={target}
-                onSave={(draft) => void save(editing.id, draft)}
-                onCancel={() => setEditing(null)}
-              />
-            )}
-            <table>
-              <thead>
-                <tr>
-                  <th>名称</th>
-                  <th>種別</th>
-                  <th>区分</th>
-                  <th>現金預金</th>
-                  <th>消込対象</th>
-                  <th>状態</th>
-                  <th />
+      {(accounts) => (
+        <>
+          <button
+            type="button"
+            onClick={() => setEditing({ id: null, row: null, key: ++serial.current })}
+          >
+            勘定科目を追加
+          </button>
+          {editing && (editing.id === null || editing.row) && (
+            <AccountEditor
+              key={editing.key}
+              initial={editing.row}
+              onSave={(draft) => void save(editing, draft)}
+              onCancel={() => setEditing(null)}
+            />
+          )}
+          <table>
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>種別</th>
+                <th>区分</th>
+                <th>現金預金</th>
+                <th>消込対象</th>
+                <th>状態</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {accounts.map((a) => (
+                <tr key={a.id}>
+                  <td>{a.name}</td>
+                  <td>{a.code ? '初期' : '追加'}</td>
+                  <td>{CATEGORY_LABEL[a.category]}</td>
+                  <td>{a.is_cash ? 'はい' : ''}</td>
+                  <td>{a.is_reconcilable ? 'はい' : ''}</td>
+                  <td>{a.is_disabled ? '使用停止' : '使用中'}</td>
+                  <td>
+                    <button
+                      type="button"
+                      className="secondary"
+                      aria-label={`${a.name}を変更`}
+                      onClick={() => void openRow(a.id)}
+                    >
+                      変更
+                    </button>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                {accounts.map((a) => (
-                  <tr key={a.id}>
-                    <td>{a.name}</td>
-                    <td>{a.code ? '初期' : '追加'}</td>
-                    <td>{CATEGORY_LABEL[a.category]}</td>
-                    <td>{a.is_cash ? 'はい' : ''}</td>
-                    <td>{a.is_reconcilable ? 'はい' : ''}</td>
-                    <td>{a.is_disabled ? '使用停止' : '使用中'}</td>
-                    <td>
-                      <button
-                        type="button"
-                        className="secondary"
-                        aria-label={`${a.name}を変更`}
-                        onClick={() => setEditing({ id: a.id })}
-                      >
-                        変更
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </>
-        );
-      }}
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
     </Loaded>
   );
 }

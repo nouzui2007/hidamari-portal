@@ -16,9 +16,23 @@ const SECTIONS: [SectionKey, string][] = [
   ['grants', '助成金'],
 ];
 
-/** マスタ管理。選んだ種類だけを読み込む。取引の登録の選択肢は onChanged で更新する */
-export function MastersScreen({ api, onChanged }: { api: MasterApi; onChanged: () => void }) {
+/**
+ * マスタ管理。選んだ種類だけを読み込む。保存中は種類の切替を止める(結果を見失わないため)。
+ * 保存の状態は親が持つ。取引の登録の選択肢は onChanged で更新する
+ */
+export function MastersScreen({
+  api,
+  onChanged,
+  saving,
+  onSavingChange,
+}: {
+  api: MasterApi;
+  onChanged: () => void;
+  saving: boolean;
+  onSavingChange: (saving: boolean) => void;
+}) {
   const [section, setSection] = useState<SectionKey>('fiscal');
+  const props = { api, onChanged, onBusyChange: onSavingChange };
 
   return (
     <main className="entry">
@@ -30,17 +44,18 @@ export function MastersScreen({ api, onChanged }: { api: MasterApi; onChanged: (
             type="button"
             className={section === key ? undefined : 'secondary'}
             aria-pressed={section === key}
+            disabled={saving}
             onClick={() => setSection(key)}
           >
             {label}
           </button>
         ))}
       </nav>
-      {section === 'fiscal' && <FiscalYearSection api={api} onChanged={onChanged} />}
-      {section === 'accounts' && <AccountSection api={api} onChanged={onChanged} />}
-      {section === 'activities' && <ActivitySection api={api} onChanged={onChanged} />}
-      {section === 'partners' && <PartnerSection api={api} onChanged={onChanged} />}
-      {section === 'grants' && <GrantSection api={api} onChanged={onChanged} />}
+      {section === 'fiscal' && <FiscalYearSection {...props} />}
+      {section === 'accounts' && <AccountSection {...props} />}
+      {section === 'activities' && <ActivitySection {...props} />}
+      {section === 'partners' && <PartnerSection {...props} />}
+      {section === 'grants' && <GrantSection {...props} />}
     </main>
   );
 }
