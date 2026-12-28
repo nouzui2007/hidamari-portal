@@ -1,9 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { authMessage, TIMEOUT_MS } from '../errors';
 import { KaikeiScreen } from '../features/kaikei/KaikeiScreen';
 import { MfaScreen } from './MfaScreen';
 
-type State = 'loading' | 'error' | 'inactive' | 'password' | 'mfa' | 'ready';
+type State = 'loading' | 'error' | 'expired' | 'inactive' | 'password' | 'mfa' | 'ready';
 
 interface MyStatus {
   active: boolean;
@@ -12,8 +13,8 @@ interface MyStatus {
 }
 
 async function loadState(client: SupabaseClient): Promise<State> {
-  const { data, error } = await client.rpc('my_status');
-  if (error) return 'error';
+  const { data, error } = await client.rpc('my_status').abortSignal(AbortSignal.timeout(TIMEOUT_MS));
+  if (error) return authMessage(error) ? 'expired' : 'error';
   const status = (data as MyStatus[])[0];
   if (!status || !status.active) return 'inactive';
   // パスワード変更の機能がないため、二要素認証の登録より先に案内する
@@ -37,6 +38,12 @@ export function AccountGate({ client, userId }: { client: SupabaseClient; userId
 
   let body: ReactNode;
   if (state === 'loading') body = <p className="card">読み込み中…</p>;
+  else if (state === 'expired')
+    body = (
+      <main className="card">
+        <p role="alert">利用者の状態を確認できませんでした。ログアウトして、ログインし直してください。</p>
+      </main>
+    );
   else if (state === 'error')
     body = (
       <main className="card">
@@ -65,7 +72,7 @@ export function AccountGate({ client, userId }: { client: SupabaseClient; userId
     <>
       <header className="app-header">
         <strong>ひだまり業務システム</strong>
-        <button type="button" className="secondary" onClick={() => void client.auth.signOut()}>
+        <button type="button" className="secondary" onClick={() => void client.auth.signOut({ scope: 'local' })}>
           ログアウト
         </button>
       </header>

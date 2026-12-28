@@ -1,4 +1,5 @@
 import { useRef, useState, type FormEvent } from 'react';
+import { authMessage } from '../../errors';
 import { formatYen, parseAmount } from './amount';
 import type { ApiError, KaikeiApi, SavedEntry, SameDayEntry } from './api';
 import { todayInJapan } from './date';
@@ -35,13 +36,18 @@ type Notice =
   | { kind: 'duplicate'; entries: SameDayEntry[]; pending: Pending }
   | { kind: 'conflict'; saved: SavedEntry };
 
+// 一意キーは画面を開いている間だけ持つ。再読み込みやログアウトで失われる
+const RESEND_NOTE =
+  'この画面のまま、もう一度「登録」を押せば二重になりません。再読み込みやログアウトをした場合は、登録済みかどうかを確認してから入力してください。';
+
 function errorMessage(error: ApiError): string {
+  const auth = authMessage(error);
+  if (auth) return auth;
   // コードがないのは通信の失敗や時間切れ。DB側で登録された可能性がある
   if (!error.code)
-    return '通信に失敗しました。登録できたかどうか分かりません。画面を閉じずに、もう一度「登録」を押してください(同じ取引が二重に登録されることはありません)。';
+    return `通信に失敗しました。登録できたかどうか分かりません。${RESEND_NOTE}`;
   // DB関数のメッセージは日本語。それ以外の内部の文言は出さない
   if (/[぀-ヿ一-鿿]/.test(error.message)) return error.message;
-  if (error.code === '42501') return 'この操作の権限がありません。ログインし直してください。';
   return `登録できませんでした(エラーコード: ${error.code})。`;
 }
 
@@ -144,11 +150,12 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     let saved: SavedEntry | null;
     try {
       saved = await api.findByKey(keyRef.current);
-    } catch {
+    } catch (error) {
       setNotice({
         kind: 'error',
         messages: [
-          '前の送信で登録されている可能性がありますが、保存された内容を確認できませんでした。今の入力内容が保存されたとは限りません。通信を確かめて、もう一度「登録」を押してください。',
+          '前の送信で登録されている可能性がありますが、保存された内容を確認できませんでした。今の入力内容が保存されたとは限りません。',
+          authMessage(error) ?? `通信を確かめてください。${RESEND_NOTE}`,
         ],
       });
       return true;
@@ -203,10 +210,10 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
       let sameDay: SameDayEntry[];
       try {
         sameDay = await api.listSameDay(pending.date);
-      } catch {
+      } catch (error) {
         setNotice({
           kind: 'error',
-          messages: ['通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'],
+          messages: [authMessage(error) ?? '通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'],
         });
         return;
       }
@@ -417,7 +424,13 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
               <p>
                 この画面では伝票の修正や取消はできません。今の内容を別の伝票として登録すると、保存済みの伝票と両方が残ります。
               </p>
-              <button type="button" onClick={() => reset(false)}>
+              <button
+                type="button"
+                onClick={() => {
+                  reset(false);
+                  setNotice({ kind: 'none' });
+                }}
+              >
                 保存済みの内容でよい(入力を消す)
               </button>
               <button

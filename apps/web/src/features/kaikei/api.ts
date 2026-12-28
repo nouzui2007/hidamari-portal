@@ -1,8 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { TIMEOUT_MS } from '../../errors';
 import type { BusinessCategory, EntryType, JournalLine, Masters } from './types';
 
 const PAGE_SIZE = 1000;
-const TIMEOUT_MS = 30_000;
 
 export interface ApiError {
   code: string;
@@ -37,6 +37,8 @@ export async function fetchAll<T>(page: (from: number, to: number) => Page<T>): 
   }
 }
 
+const timeout = () => AbortSignal.timeout(TIMEOUT_MS);
+
 export function createKaikeiApi(client: SupabaseClient) {
   const db = () => client.schema('accounting');
 
@@ -46,7 +48,8 @@ export function createKaikeiApi(client: SupabaseClient) {
         .from('member_roles')
         .select('role')
         .eq('user_id', userId)
-        .eq('role', 'accountant');
+        .eq('role', 'accountant')
+        .abortSignal(timeout());
       if (error) throw error;
       return data.length > 0;
     },
@@ -59,13 +62,20 @@ export function createKaikeiApi(client: SupabaseClient) {
             .select('id, code, name, category, is_cash')
             .eq('is_disabled', false)
             .order('id')
-            .range(from, to),
+            .range(from, to)
+            .abortSignal(timeout()),
         ),
         fetchAll<Masters['partners'][number]>((from, to) =>
-          db().from('partners').select('id, name').order('name').order('id').range(from, to),
+          db().from('partners').select('id, name').order('name').order('id').range(from, to).abortSignal(timeout()),
         ),
         fetchAll<Masters['activities'][number]>((from, to) =>
-          db().from('activities').select('id, name').eq('is_disabled', false).order('id').range(from, to),
+          db()
+            .from('activities')
+            .select('id, name')
+            .eq('is_disabled', false)
+            .order('id')
+            .range(from, to)
+            .abortSignal(timeout()),
         ),
       ]);
       return { accounts, partners, activities };
@@ -82,7 +92,8 @@ export function createKaikeiApi(client: SupabaseClient) {
         .eq('journal_lines.accounts.is_disabled', false)
         .order('entry_date', { ascending: false })
         .order('id', { ascending: false })
-        .limit(1);
+        .limit(1)
+        .abortSignal(timeout());
       if (error) throw error;
       const lines = (data[0]?.journal_lines ?? []) as unknown as {
         line_no: number;
@@ -100,7 +111,8 @@ export function createKaikeiApi(client: SupabaseClient) {
           .eq('entry_date', date)
           .eq('status', 'active')
           .order('id')
-          .range(from, to),
+          .range(from, to)
+          .abortSignal(timeout()),
       );
     },
 
@@ -111,6 +123,7 @@ export function createKaikeiApi(client: SupabaseClient) {
           'id, entry_number, entry_date, status, journal_lines(line_no, side, account_id, amount, partner_id, activity_id, business_category, note)',
         )
         .eq('idempotency_key', key)
+        .abortSignal(timeout())
         .maybeSingle();
       if (error) throw error;
       if (!data) return null;
@@ -122,7 +135,7 @@ export function createKaikeiApi(client: SupabaseClient) {
     async createEntry(key: string, date: string, lines: JournalLine[]): Promise<ApiError | null> {
       const { error } = await db()
         .rpc('create_entry', { p_key: key, p_date: date, p_lines: lines })
-        .abortSignal(AbortSignal.timeout(TIMEOUT_MS));
+        .abortSignal(timeout());
       return error;
     },
   };

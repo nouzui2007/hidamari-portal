@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState, type FormEvent } from 'react';
 type Factor =
   | { kind: 'loading' }
   | { kind: 'error' }
-  | { kind: 'none'; unverifiedIds: string[] }
+  | { kind: 'none' }
   | { kind: 'enrolling'; id: string; qr: string; secret: string }
   | { kind: 'verified'; id: string };
 
@@ -14,26 +14,35 @@ export function MfaScreen({ client, onVerified }: { client: SupabaseClient; onVe
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  const listTotp = useCallback(async () => {
+    const { data, error: failure } = await client.auth.mfa.listFactors();
+    return failure ? null : data.all.filter((f) => f.factor_type === 'totp');
+  }, [client]);
+
   const load = useCallback(async () => {
     setFactor({ kind: 'loading' });
-    const { data, error: failure } = await client.auth.mfa.listFactors();
-    if (failure) return setFactor({ kind: 'error' });
-    const totp = data.all.filter((f) => f.factor_type === 'totp');
+    const totp = await listTotp();
+    if (!totp) return setFactor({ kind: 'error' });
     const verified = totp.find((f) => f.status === 'verified');
-    setFactor(
-      verified ? { kind: 'verified', id: verified.id } : { kind: 'none', unverifiedIds: totp.map((f) => f.id) },
-    );
-  }, [client]);
+    setFactor(verified ? { kind: 'verified', id: verified.id } : { kind: 'none' });
+  }, [listTotp]);
   useEffect(() => void load(), [load]);
 
-  async function enroll(unverifiedIds: string[]) {
+  async function enroll() {
     setBusy(true);
     setError('');
-    // 途中でやめた登録が残っていると、登録し直せない
-    for (const factorId of unverifiedIds) await client.auth.mfa.unenroll({ factorId });
-    const { data, error: failure } = await client.auth.mfa.enroll({ factorType: 'totp' });
-    if (failure) setError('二要素認証の登録を始められませんでした。もう一度お試しください。');
-    else setFactor({ kind: 'enrolling', id: data.id, qr: data.totp.qr_code, secret: data.totp.secret });
+    const failed = '二要素認証の登録を始められませんでした。もう一度お試しください。';
+    // 途中でやめた登録や、応答が届かなかった登録が残っていると登録し直せない。押すたびに調べ直す
+    const totp = await listTotp();
+    const verified = totp?.find((f) => f.status === 'verified');
+    if (!totp) setError(failed);
+    else if (verified) setFactor({ kind: 'verified', id: verified.id });
+    else {
+      for (const { id } of totp) await client.auth.mfa.unenroll({ factorId: id });
+      const { data, error: failure } = await client.auth.mfa.enroll({ factorType: 'totp' });
+      if (failure) setError(failed);
+      else setFactor({ kind: 'enrolling', id: data.id, qr: data.totp.qr_code, secret: data.totp.secret });
+    }
     setBusy(false);
   }
 
@@ -63,7 +72,7 @@ export function MfaScreen({ client, onVerified }: { client: SupabaseClient; onVe
       {factor.kind === 'none' && (
         <>
           <p>この権限では二要素認証が必須です。認証アプリを用意してください。</p>
-          <button type="button" disabled={busy} onClick={() => void enroll(factor.unverifiedIds)}>
+          <button type="button" disabled={busy} onClick={() => void enroll()}>
             認証アプリを登録する
           </button>
         </>
