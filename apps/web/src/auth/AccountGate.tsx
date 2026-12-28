@@ -1,0 +1,75 @@
+import type { SupabaseClient } from '@supabase/supabase-js';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { KaikeiScreen } from '../features/kaikei/KaikeiScreen';
+import { MfaScreen } from './MfaScreen';
+
+type State = 'loading' | 'error' | 'inactive' | 'password' | 'mfa' | 'ready';
+
+interface MyStatus {
+  active: boolean;
+  must_change_password: boolean;
+  mfa_required: boolean;
+}
+
+async function loadState(client: SupabaseClient): Promise<State> {
+  const { data, error } = await client.rpc('my_status');
+  if (error) return 'error';
+  const status = (data as MyStatus[])[0];
+  if (!status || !status.active) return 'inactive';
+  // パスワード変更の機能がないため、二要素認証の登録より先に案内する
+  if (status.must_change_password) return 'password';
+  if (status.mfa_required) {
+    const aal = await client.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aal.error) return 'error';
+    if (aal.data.currentLevel !== 'aal2') return 'mfa';
+  }
+  return 'ready';
+}
+
+export function AccountGate({ client, userId }: { client: SupabaseClient; userId: string }) {
+  const [state, setState] = useState<State>('loading');
+
+  const check = useCallback(() => {
+    setState('loading');
+    loadState(client).then(setState, () => setState('error'));
+  }, [client]);
+  useEffect(check, [check]);
+
+  let body: ReactNode;
+  if (state === 'loading') body = <p className="card">読み込み中…</p>;
+  else if (state === 'error')
+    body = (
+      <main className="card">
+        <p role="alert">利用者の状態を確認できませんでした。</p>
+        <button type="button" onClick={check}>
+          もう一度確認する
+        </button>
+      </main>
+    );
+  else if (state === 'inactive')
+    body = (
+      <main className="card">
+        <p role="alert">このアカウントは利用できません。管理者に連絡してください。</p>
+      </main>
+    );
+  else if (state === 'password')
+    body = (
+      <main className="card">
+        <p role="alert">パスワード変更が必要。この機能は準備中</p>
+      </main>
+    );
+  else if (state === 'mfa') body = <MfaScreen client={client} onVerified={check} />;
+  else body = <KaikeiScreen client={client} userId={userId} />;
+
+  return (
+    <>
+      <header className="app-header">
+        <strong>ひだまり業務システム</strong>
+        <button type="button" className="secondary" onClick={() => void client.auth.signOut()}>
+          ログアウト
+        </button>
+      </header>
+      {body}
+    </>
+  );
+}
