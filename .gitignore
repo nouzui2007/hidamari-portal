@@ -6,3 +6,4 @@ dist/
 *.csv
 data/
 supabase/.temp/
+*.tsbuildinfo
