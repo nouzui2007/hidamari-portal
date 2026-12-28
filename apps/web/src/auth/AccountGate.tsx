@@ -29,6 +29,17 @@ async function loadState(client: SupabaseClient): Promise<State> {
 
 export function AccountGate({ client, userId }: { client: SupabaseClient; userId: string }) {
   const [state, setState] = useState<State>('loading');
+  const [signingOut, setSigningOut] = useState(false);
+
+  // トークンの期限切れと通信断が重なると、完了まで時間がかかる
+  async function signOut() {
+    setSigningOut(true);
+    try {
+      await client.auth.signOut({ scope: 'local' });
+    } finally {
+      setSigningOut(false);
+    }
+  }
 
   const check = useCallback(() => {
     setState('loading');
@@ -72,10 +83,15 @@ export function AccountGate({ client, userId }: { client: SupabaseClient; userId
     <>
       <header className="app-header">
         <strong>ひだまり業務システム</strong>
-        <button type="button" className="secondary" onClick={() => void client.auth.signOut({ scope: 'local' })}>
+        <button type="button" className="secondary" disabled={signingOut} onClick={() => void signOut()}>
           ログアウト
         </button>
       </header>
+      {signingOut && (
+        <p role="status" className="card">
+          ログアウト中です。完了するまで画面を閉じないでください
+        </p>
+      )}
       {body}
     </>
   );

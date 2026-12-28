@@ -40,6 +40,10 @@ type Notice =
 const RESEND_NOTE =
   'この画面のまま、もう一度「登録」を押せば二重になりません。再読み込みやログアウトをした場合は、登録済みかどうかを確認してから入力してください。';
 
+// 結果不明の送信がある状態でログインし直すと、一意キーが失われて二重登録を防げない
+const CHECK_AFTER_LOGIN =
+  '前の送信が登録されている可能性があります。ログインし直した後、登録済みかどうかを確認してから入力してください。';
+
 function errorMessage(error: ApiError): string {
   const auth = authMessage(error);
   if (auth) return auth;
@@ -69,6 +73,8 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
   // 再送では同じキーを使い、成功したら作り直す
   const keyRef = useRef<string>(crypto.randomUUID());
   const busyRef = useRef(false);
+  // 今のキーで、結果が分からない送信があったか。キーを作り直すときに消す
+  const uncertainRef = useRef(false);
   // 前回値の問い合わせの返事が、取引先の切替より後に届いた場合に捨てる
   const lookupRef = useRef(0);
 
@@ -137,8 +143,18 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     void applyLastUsed(form.partnerId, type);
   }
 
-  function reset(keepHeader: boolean) {
+  function renewKey() {
     keyRef.current = crypto.randomUUID();
+    uncertainRef.current = false;
+  }
+
+  /** 認証や権限のエラーの案内。結果不明の送信があれば、二重登録の注意を残す */
+  function authMessages(auth: string): string[] {
+    return uncertainRef.current ? [auth, CHECK_AFTER_LOGIN] : [auth];
+  }
+
+  function reset(keepHeader: boolean) {
+    renewKey();
     lookupRef.current++;
     setForm((f) =>
       keepHeader ? { ...emptyForm(), type: f.type, date: f.date, payment: f.payment } : emptyForm(),
@@ -151,11 +167,14 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     try {
       saved = await api.findByKey(keyRef.current);
     } catch (error) {
+      // ここに来るのは同じキーの伝票があるときなので、前の送信は結果不明だったことになる
+      uncertainRef.current = true;
+      const auth = authMessage(error);
       setNotice({
         kind: 'error',
         messages: [
           '前の送信で登録されている可能性がありますが、保存された内容を確認できませんでした。今の入力内容が保存されたとは限りません。',
-          authMessage(error) ?? `通信を確かめてください。${RESEND_NOTE}`,
+          ...(auth ? authMessages(auth) : [`通信を確かめてください。${RESEND_NOTE}`]),
         ],
       });
       return true;
@@ -179,7 +198,9 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
     }
     // 23505 は、同じキーの伝票がすでにある場合
     if (error.code === '23505' && (await resolveSaved(pending))) return;
-    setNotice({ kind: 'error', messages: [errorMessage(error)] });
+    if (!error.code) uncertainRef.current = true;
+    const auth = authMessage(error);
+    setNotice({ kind: 'error', messages: auth ? authMessages(auth) : [errorMessage(error)] });
   }
 
   async function exclusively(action: () => Promise<void>) {
@@ -211,9 +232,10 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
       try {
         sameDay = await api.listSameDay(pending.date);
       } catch (error) {
+        const auth = authMessage(error);
         setNotice({
           kind: 'error',
-          messages: [authMessage(error) ?? '通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'],
+          messages: auth ? authMessages(auth) : ['通信に失敗し、重複の確認ができませんでした。もう一度「登録」を押してください。'],
         });
         return;
       }
@@ -405,11 +427,13 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
             <div role="alert" className="error">
               <p>
                 <strong>今の入力内容は保存されていません。</strong>
-                前の送信が成功していて、直す前の内容が伝票番号 {notice.saved.entry_number} として登録されています。
+                {notice.saved.status === 'active'
+                  ? `前の送信が成功していて、直す前の内容が伝票番号 ${notice.saved.entry_number} として登録されています。`
+                  : `前の送信は伝票番号 ${notice.saved.entry_number} として登録されましたが、その伝票は取り消されています。`}
               </p>
               <p>
-                保存されている内容: 発生日 {notice.saved.entry_date}
-                {notice.saved.status !== 'active' && '(取消済み)'}
+                {notice.saved.status === 'active' ? '保存されている内容' : '取り消された伝票の内容'}: 発生日{' '}
+                {notice.saved.entry_date}
               </p>
               <ul>
                 {notice.saved.lines.map((l, i) => (
@@ -422,7 +446,9 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
                 ))}
               </ul>
               <p>
-                この画面では伝票の修正や取消はできません。今の内容を別の伝票として登録すると、保存済みの伝票と両方が残ります。
+                {notice.saved.status === 'active'
+                  ? 'この画面では伝票の修正や取消はできません。今の内容を別の伝票として登録すると、保存済みの伝票と両方が残ります。'
+                  : '今の内容を登録する場合は、別の伝票として登録し直してください。'}
               </p>
               <button
                 type="button"
@@ -431,13 +457,13 @@ export function EntryForm({ api, masters }: { api: KaikeiApi; masters: Masters }
                   setNotice({ kind: 'none' });
                 }}
               >
-                保存済みの内容でよい(入力を消す)
+                {notice.saved.status === 'active' ? '保存済みの内容でよい(入力を消す)' : '登録しない(入力を消す)'}
               </button>
               <button
                 type="button"
                 className="secondary"
                 onClick={() => {
-                  keyRef.current = crypto.randomUUID();
+                  renewKey();
                   setNotice({ kind: 'none' });
                 }}
               >

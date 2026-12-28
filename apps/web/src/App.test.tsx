@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -333,13 +333,38 @@ describe('保存内容との食い違い', () => {
     expect(created()[1]!.body.p_key).not.toBe(created()[0]!.body.p_key);
   });
 
+  it('発生日だけを直して再送しても、保存されていないと表示する', async () => {
+    const { user, created } = await lostAndSaved();
+    fireEvent.change(screen.getByLabelText('発生日'), { target: { value: '2027-04-02' } });
+    await register(user);
+    expect(await screen.findByText('今の入力内容は保存されていません。')).toBeTruthy();
+    expect(screen.queryByText(/登録できていました/)).toBeNull();
+    expect(created()).toHaveLength(2);
+    expect((screen.getByLabelText('発生日') as HTMLInputElement).value).toBe('2027-04-02');
+  });
+
+  it('食い違いの表示は、入力を変えても消えない', async () => {
+    const { user } = await lostAndSaved();
+    await user.type(screen.getByLabelText('備考'), 'x');
+    await register(user);
+    expect(await screen.findByText('今の入力内容は保存されていません。')).toBeTruthy();
+    await user.type(screen.getByLabelText('備考'), 'y');
+    await user.click(screen.getByRole('button', { name: '行を追加' }));
+    expect(screen.getByText('今の入力内容は保存されていません。')).toBeTruthy();
+    expect(buttonDisabled()).toBe(true);
+  });
+
   it('同じ内容でも保存された伝票が取消済みなら、成功にしない', async () => {
     const entries: FakeEntry[] = [];
     const { user } = await lostAndSaved(entries);
     entries[0]!.status = 'cancelled';
     await register(user);
     expect(await screen.findByText('今の入力内容は保存されていません。')).toBeTruthy();
-    expect(screen.getByRole('alert').textContent).toContain('(取消済み)');
+    const alert = screen.getByRole('alert');
+    expect(alert.textContent).toContain('伝票番号 3 として登録されましたが、その伝票は取り消されています。');
+    expect(alert.textContent).not.toContain('直す前の内容が');
+    expect(alert.textContent).not.toContain('両方が残ります');
+    expect(screen.getByRole('button', { name: '登録しない(入力を消す)' })).toBeTruthy();
     expect(screen.queryByText(/登録できていました/)).toBeNull();
   });
 });
@@ -409,6 +434,35 @@ describe('前回値と収支の切替', () => {
     expect(selected('事業区分')).toBe('');
   });
 
+  const history = (id: number, partnerId: number, account: number, category: string) =>
+    entry(id, { journal_lines: [line(account, 100, partnerId, category)] });
+  const choosePartner = (user: User, name: string) => user.selectOptions(screen.getByLabelText('取引先'), name);
+
+  it('自動で入れた科目と事業区分は、取引先の切替で置き換わる', async () => {
+    const { user } = await login({ entries: [history(1, 101, 10, 'common'), history(2, 102, 9, 'profit')] });
+    await screen.findByRole('heading', { name: '取引の登録' });
+    await choosePartner(user, '架空商店');
+    await waitFor(() => expect(selected('科目')).toBe('10'));
+    await choosePartner(user, 'テスト太郎');
+    await waitFor(() => expect(selected('科目')).toBe('9'));
+    expect(selected('事業区分')).toBe('profit');
+    await choosePartner(user, '指定なし');
+    expect(selected('科目')).toBe('');
+    expect(selected('事業区分')).toBe('');
+  });
+
+  it('自動で入った後に手で選び直した値は、取引先を切り替えても残る', async () => {
+    const { user } = await login({ entries: [history(1, 101, 10, 'common')] });
+    await screen.findByRole('heading', { name: '取引の登録' });
+    await choosePartner(user, '架空商店');
+    await waitFor(() => expect(selected('科目')).toBe('10'));
+    await user.selectOptions(screen.getByLabelText('科目'), '消耗品費');
+    await user.selectOptions(screen.getByLabelText('事業区分'), '非収益事業');
+    await choosePartner(user, 'テスト太郎');
+    expect(selected('科目')).toBe('9');
+    expect(selected('事業区分')).toBe('non_profit');
+  });
+
   it('収支を切り替えると科目は選び直しになる', async () => {
     const { user } = await login();
     await fill(user);
@@ -459,6 +513,74 @@ describe('認証切れ・通信', () => {
     expect(created()).toHaveLength(0);
   });
 
+  const checkNote = /前の送信が登録されている可能性があります。ログインし直した後/;
+
+  it.each(['重複確認', '登録'] as const)('結果不明の送信の後の%sの認証エラーは、二重登録の注意を添える', async (at) => {
+    let sent = 0;
+    const { user } = await login({
+      handle: (c) => {
+        if (isCreate(c)) {
+          if (++sent === 1) throw new TypeError('Failed to fetch');
+          return fail('42501', 403);
+        }
+        return at === '重複確認' && sent > 0 && c.params.has('entry_date') ? fail('PGRST301', 401) : undefined;
+      },
+    });
+    await fill(user);
+    await register(user);
+    await screen.findByText(/登録できたかどうか分かりません/);
+    // 2回続けて認証エラーになっても注意は残る
+    for (let i = 0; i < 2; i++) {
+      await register(user);
+      expect(await screen.findByText(/ログインし直してください。$/)).toBeTruthy();
+      expect(screen.getByText(checkNote)).toBeTruthy();
+    }
+  });
+
+  it('結果不明の送信が解決した後の認証エラーには、注意を添えない', async () => {
+    let sent = 0;
+    const { user } = await login({
+      handle: (c) => {
+        if (!isCreate(c)) return undefined;
+        sent++;
+        if (sent === 1) throw new TypeError('Failed to fetch');
+        return sent === 2 ? json(1) : fail('42501', 403);
+      },
+    });
+    await fill(user);
+    await register(user);
+    await screen.findByText(/登録できたかどうか分かりません/);
+    await register(user);
+    await screen.findByText('登録しました。');
+    await fill(user);
+    await register(user);
+    expect(await screen.findByText(/この操作の権限がありません/)).toBeTruthy();
+    expect(screen.queryByText(checkNote)).toBeNull();
+  });
+
+  it('利用者の状態の確認が認証切れなら、ログインし直しを案内する', async () => {
+    await login({ handle: (c) => (c.path === '/rest/v1/rpc/my_status' ? fail('PGRST301', 401) : undefined) });
+    expect(await screen.findByText(/ログアウトして、ログインし直してください/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'もう一度確認する' })).toBeNull();
+  });
+
+  it('ログアウトに時間がかかる間は、ボタンを無効にして案内する', async () => {
+    const { user, client } = await login();
+    await screen.findByRole('heading', { name: '取引の登録' });
+    let finish!: () => void;
+    const signOut = vi
+      .spyOn(client.auth, 'signOut')
+      .mockReturnValue(new Promise((resolve) => (finish = () => resolve({ error: null }))));
+    const button = screen.getByRole('button', { name: 'ログアウト' }) as HTMLButtonElement;
+    await user.click(button);
+    expect(button.disabled).toBe(true);
+    expect(screen.getByText('ログアウト中です。完了するまで画面を閉じないでください')).toBeTruthy();
+    await user.click(button);
+    expect(signOut).toHaveBeenCalledTimes(1);
+    await act(async () => finish());
+    expect(button.disabled).toBe(false);
+  });
+
   it('保存内容の確認の権限エラー', async () => {
     const { user } = await login({
       handle: (c) => {
@@ -469,6 +591,7 @@ describe('認証切れ・通信', () => {
     await fill(user);
     await register(user);
     expect(await screen.findByText('ログインの有効期限が切れました。ログインし直してください。')).toBeTruthy();
+    expect(screen.getByText(checkNote)).toBeTruthy();
   });
 
   it('一覧の読み込みの認証切れ', async () => {
@@ -547,6 +670,23 @@ describe('利用者の切替と二要素認証の再試行', () => {
     await user.click(button);
     expect(await screen.findByText('FAKESECRET')).toBeTruthy();
     expect(calls.some((c) => c.method === 'DELETE' && c.path === '/auth/v1/factors/stale')).toBe(true);
+  });
+});
+
+describe('二要素認証の登録の直前に確認済みになった場合', () => {
+  it('登録し直さず、コードの入力に進む', async () => {
+    const factors: NonNullable<FakeOptions['factors']> = [];
+    const { user, calls } = await login({
+      status: { active: true, must_change_password: false, mfa_required: true },
+      factors,
+    });
+    const button = await screen.findByRole('button', { name: '認証アプリを登録する' });
+    // 別の端末やタブで登録が終わった
+    factors.push({ id: 'done', factor_type: 'totp', status: 'verified' });
+    await user.click(button);
+    expect(await screen.findByLabelText('認証コード(6桁)')).toBeTruthy();
+    expect(screen.queryByText('FAKESECRET')).toBeNull();
+    expect(calls.some((c) => c.path === '/auth/v1/factors' || c.method === 'DELETE')).toBe(false);
   });
 });
 
