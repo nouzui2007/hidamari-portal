@@ -144,6 +144,26 @@ race '締めの最中の消込は拒否' "select accounting.close_month('2028-02
   "select accounting.link_settlement($original, $pay, 100)" denied
 check '締めた月に消込がない' "select $(linked $original) = 0"
 
+# 訂正と取消・訂正の競合
+new_original() { # $1: 日付。sale_id を設定する
+  as_accountant "$(entry '' "$1" cash bank_1)" 0 | sql -o /dev/null
+  sale_id=$(sql -At -c "select id from accounting.journal_entries where entry_date = '$1'")
+}
+correct() { echo "select accounting.correct_entry($sale_id, 1, 0, gen_random_uuid(), '2027-08-25', tests.pair('bank_1','cash',100))"; }
+corrections() { echo "(select count(*) from accounting.journal_entries where corrects_entry_id = $sale_id and status = 'active')"; }
+
+new_original 2027-08-21
+race '訂正の最中の取消は拒否' "$(correct)" "select accounting.cancel_entry($sale_id, 1, '架空')" denied
+check '元は有効で訂正が1件' "select $(corrections) = 1 and status = 'active' from accounting.journal_entries where id = $sale_id"
+
+new_original 2027-08-22
+race '取消の最中の訂正は拒否' "select accounting.cancel_entry($sale_id, 1, '架空')" "$(correct)" denied
+check '取消した元に訂正がない' "select $(corrections) = 0 and status = 'cancelled' from accounting.journal_entries where id = $sale_id"
+
+new_original 2027-08-23
+race '同時の訂正は後が拒否' "$(correct)" "$(correct)" denied
+check '訂正は1件' "select $(corrections) = 1"
+
 sql -At <<'SQL'
 select 'NG: ' || label || coalesce(' (' || detail || ')', '') from tests.results where not passed order by id;
 select format('合計 %s / 成功 %s / 失敗 %s', count(*), count(*) filter (where passed),

@@ -118,8 +118,17 @@ begin
      and (private.switchover_confirmed() or new.entry_date > date '2027-02-28') then
     raise exception '移行データは切替確定前の2027年2月28日以前だけ追加できます' using errcode = '23514';
   end if;
+  if new.corrects_entry_id is not null and exists (
+    select 1 from accounting.journal_entries o
+    where o.id = new.corrects_entry_id and new.entry_date < o.entry_date
+  ) then
+    raise exception '訂正の発生日は元の伝票より前にできません' using errcode = '23514';
+  end if;
   if tg_op = 'UPDATE' then
-    if private.has_active_correction(old.id) then
+    -- 訂正伝票がある伝票は版番号と更新者だけ変えられる(事業区分の付与のため)
+    if private.has_active_correction(old.id)
+       and to_jsonb(new) - array['version', 'updated_by']
+           is distinct from to_jsonb(old) - array['version', 'updated_by'] then
       raise exception '訂正伝票がある伝票は変更・取消できません' using errcode = '23514';
     end if;
     if old.status = 'cancelled' then
@@ -177,11 +186,18 @@ end $$;
 create trigger check_line before insert or update on accounting.journal_lines
   for each row execute function private.check_line();
 
--- 訂正伝票がある元の伝票は、明細の追加・変更・削除もできない
+-- 訂正伝票がある元の伝票の明細は、事業区分を「未区分」から付ける変更だけできる
 create function private.check_corrected() returns trigger
 language plpgsql set search_path = ''
 as $$
 begin
+  if tg_op = 'UPDATE' then
+    if to_jsonb(new) - 'business_category' = to_jsonb(old) - 'business_category'
+       and (old.business_category = 'unassigned'
+            or new.business_category = old.business_category) then
+      return new;
+    end if;
+  end if;
   if (tg_op <> 'INSERT' and private.has_active_correction(old.entry_id))
      or (tg_op <> 'DELETE' and private.has_active_correction(new.entry_id)) then
     raise exception '訂正伝票がある伝票は変更・取消できません' using errcode = '23514';
@@ -386,8 +402,11 @@ end $$;
 
 -- 明細を書き込み、入力順の明細IDを返す。
 -- id のある明細はその行を更新し、入力にない行は削除する。
-create function private.write_lines(p_entry_id bigint, p_lines jsonb, p_allow_settles boolean)
-returns bigint[]
+-- p_ok_accounts, p_ok_activities は使用停止でも使える科目と活動(訂正元にあるもの)
+create function private.write_lines(
+  p_entry_id bigint, p_lines jsonb, p_allow_settles boolean,
+  p_ok_accounts bigint[] default '{}', p_ok_activities bigint[] default '{}'
+) returns bigint[]
 language plpgsql set search_path = ''
 as $$
 declare
@@ -397,6 +416,9 @@ declare
   v_ids bigint[] := '{}';
   v_keep bigint[];
   v_old accounting.journal_lines;
+  v_account bigint;
+  v_activity bigint;
+  v_settles jsonb;
 begin
   if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0
      or exists (select 1 from jsonb_array_elements(p_lines) x where jsonb_typeof(x) <> 'object') then
@@ -435,18 +457,32 @@ begin
       raise exception '金額は円の正の整数で指定してください' using errcode = '23514';
     end if;
     v_id := (v_line ->> 'id')::bigint;
-    -- 使用停止の科目・活動は、新しい明細と、科目・活動を変える明細では使えない。
-    -- 消込の行は、過去の債権債務を消せるよう停止科目でもよい。
+    v_account := (v_line ->> 'account_id')::bigint;
+    v_activity := (v_line ->> 'activity_id')::bigint;
+    v_settles := coalesce(v_line -> 'settles', '[]'::jsonb);
+    if jsonb_typeof(v_settles) <> 'array' then
+      raise exception '消込の指定が正しくありません' using errcode = '23514';
+    end if;
+    -- 使用停止の科目・活動は、新しい明細と、科目・活動を変える明細では使えない
     select * into v_old from accounting.journal_lines where id = v_id;
-    if (v_id is null or v_old.account_id is distinct from (v_line ->> 'account_id')::bigint)
-       and coalesce(v_line -> 'settles', '[]'::jsonb) = '[]'::jsonb
-       and exists (select 1 from accounting.accounts
-                   where id = (v_line ->> 'account_id')::bigint and is_disabled) then
+    -- 停止科目は、行の全額が消込なら過去の債権債務を消すために使える
+    if (v_id is null or v_old.account_id is distinct from v_account)
+       and v_account <> all (p_ok_accounts)
+       and exists (select 1 from accounting.accounts where id = v_account and is_disabled)
+       and (select sum(case when jsonb_typeof(x -> 'amount') = 'number'
+                            then (x ->> 'amount')::numeric end)
+              from jsonb_array_elements(v_settles) x)
+           is distinct from (v_line ->> 'amount')::numeric then
       raise exception '使用停止の科目は使えません' using errcode = '23514';
     end if;
-    if (v_id is null or v_old.activity_id is distinct from (v_line ->> 'activity_id')::bigint)
-       and exists (select 1 from accounting.activities
-                   where id = (v_line ->> 'activity_id')::bigint and is_disabled) then
+    -- 停止活動は、消込の行が元の明細と同じ活動なら使える
+    if (v_id is null or v_old.activity_id is distinct from v_activity)
+       and exists (select 1 from accounting.activities where id = v_activity and is_disabled)
+       and v_activity <> all (p_ok_activities)
+       and (v_settles = '[]'::jsonb or exists (
+              select 1 from jsonb_array_elements(v_settles) x
+                left join accounting.journal_lines o on o.id = (x ->> 'line_id')::bigint
+               where o.activity_id is distinct from v_activity)) then
       raise exception '使用停止の活動は使えません' using errcode = '23514';
     end if;
     if v_id is null then
@@ -571,8 +607,10 @@ begin
 end $$;
 
 -- 訂正仕訳: 元の伝票を参照する新しい伝票。元の伝票は締めた月のままでよい
+-- p_version は元の伝票の版番号、p_correction_count は画面が見た有効な訂正の件数
 create function accounting.correct_entry(
-  p_original_id bigint, p_key uuid, p_date date, p_lines jsonb
+  p_original_id bigint, p_version integer, p_correction_count integer,
+  p_key uuid, p_date date, p_lines jsonb
 ) returns bigint
 language plpgsql security definer set search_path = ''
 as $$
@@ -586,12 +624,25 @@ begin
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
   end if;
+  if v_original.version is distinct from p_version then
+    raise exception 'ほかの人が先に変更しました。開き直してください' using errcode = 'PT409';
+  end if;
   if v_original.status <> 'active' then
     raise exception '取消した伝票は訂正できません' using errcode = '23514';
   end if;
   perform private.require_manual_editable(v_original.is_migrated);
   v_id := private.insert_entry(p_key, p_date, 'manual', p_original_id);
-  perform private.write_lines(v_id, p_lines, false);
+  -- 二重の打ち消しを防ぐ。二重送信は一意キーの検査が先に拒否する
+  if p_correction_count is distinct from (
+    select count(*) from accounting.journal_entries
+    where corrects_entry_id = p_original_id and status = 'active' and id <> v_id
+  ) then
+    raise exception 'ほかの訂正が先に登録されました。開き直してください' using errcode = 'PT409';
+  end if;
+  perform private.write_lines(v_id, p_lines, false,
+    array(select account_id from accounting.journal_lines where entry_id = p_original_id),
+    array(select activity_id from accounting.journal_lines
+          where entry_id = p_original_id and activity_id is not null));
   return v_id;
 end $$;
 
@@ -876,7 +927,7 @@ revoke all on all functions in schema private from public, anon, service_role;
 
 grant execute on function
   accounting.create_entry(uuid, date, jsonb),
-  accounting.correct_entry(bigint, uuid, date, jsonb),
+  accounting.correct_entry(bigint, integer, integer, uuid, date, jsonb),
   accounting.update_entry(bigint, integer, date, jsonb),
   accounting.cancel_entry(bigint, integer, text),
   accounting.register_settlement_entry(uuid, date, jsonb),
