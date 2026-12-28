@@ -53,6 +53,67 @@ echo "select tests.record('同時に外し合うと後の操作は拒否', '$sec
 select tests.record('管理者が1人残る', (select count(*) = 1 from public.profiles where is_admin));" \
   | sql -o /dev/null
 
+# 帳簿の同時実行。最初の操作がトランザクションを開いたまま待つ間に、次の操作を流す
+accountant=00000000-0000-0000-0000-000000000003
+as_accountant() { # $1: 実行するSQL, $2: コミット前に待つ秒数
+  cat <<SQL
+begin;
+select set_config('request.jwt.claims', '{"sub":"$accountant","aal":"aal2"}', true);
+set local role authenticated;
+$1;
+select pg_sleep($2);
+commit;
+SQL
+}
+race() { # $1: ラベル, $2: 先の操作, $3: 後の操作, $4: 後の操作の期待 ok|denied
+  as_accountant "$2" 2 | sql -o /dev/null &
+  local pid=$! got=ok
+  sleep 0.7
+  as_accountant "$3" 0 | sql -o /dev/null 2>/dev/null || got=denied
+  wait "$pid"
+  echo "select tests.record('$1', '$got' = '$4');" | sql -o /dev/null
+}
+check() { echo "select tests.record('$1', ($2));" | sql -o /dev/null; }
+entry() { # $1: 一意キー(省略時は自動), $2: 日付, $3: 借方, $4: 貸方
+  local key="gen_random_uuid()"
+  [ -n "$1" ] && key="'$1'"
+  echo "select accounting.create_entry($key, '$2', tests.pair('$3','$4',100))"
+}
+last_line() { # $1: 発生日, $2: 借方/貸方
+  sql -At -c "select l.id from accounting.journal_lines l join accounting.journal_entries e on e.id = l.entry_id
+    where e.entry_date = '$1' and l.side = '$2' and l.account_id = tests.acc('accounts_receivable')"
+}
+
+for d in "2027-10-01 accounts_receivable sales" "2027-10-02 cash accounts_receivable" "2027-10-03 cash accounts_receivable"; do
+  read -r date debit credit <<<"$d"
+  as_accountant "$(entry '' "$date" "$debit" "$credit")" 0 | sql -o /dev/null
+done
+original=$(last_line 2027-10-01 debit)
+pay1=$(last_line 2027-10-02 credit)
+pay2=$(last_line 2027-10-03 credit)
+race '同じ債権の二重消込は後が拒否' "select accounting.link_settlement($original, $pay1, 100)" \
+  "select accounting.link_settlement($original, $pay2, 100)" denied
+check '消込の合計は明細の金額以下' "select sum(amount) = 100 from accounting.settlements where original_line_id = $original"
+
+key=20000000-0000-0000-0000-000000000001
+race '二重送信は後が拒否' "$(entry $key 2027-10-04 cash bank_1)" "$(entry $key 2027-10-04 cash bank_1)" denied
+check '二重送信でも伝票は1件' "select count(*) = 1 from accounting.journal_entries where idempotency_key = '$key'"
+
+race '同時の登録は両方通る' "$(entry '' 2027-10-05 cash bank_1)" "$(entry '' 2027-10-05 cash bank_1)" ok
+check '伝票番号は重複しない' "select count(distinct entry_number) = 2 from accounting.journal_entries where entry_date = '2027-10-05'"
+
+race '締めの最中の登録は拒否' "select accounting.close_month('2027-11-01')" "$(entry '' 2027-11-10 cash bank_1)" denied
+check '締めた月に伝票がない' "select count(*) = 0 from accounting.journal_entries where entry_date = '2027-11-10'"
+
+race '登録の最中の締めは登録の後に通る' "$(entry '' 2027-12-10 cash bank_1)" "select accounting.close_month('2027-12-01')" ok
+check '先の登録は残る' "select count(*) = 1 from accounting.journal_entries where entry_date = '2027-12-10'"
+
+acct=$(as_accountant "select 'ID=' || accounting.create_account('架空競合科目','asset')" 0 | sql -At | sed -n 's/^ID=//p')
+race '登録の最中の科目区分の変更は拒否' \
+  "select accounting.create_entry(gen_random_uuid(), '2027-10-06', jsonb_build_array(
+     jsonb_build_object('side','debit','account_id',$acct,'amount',1), tests.line('credit','cash',1)))" \
+  "select accounting.update_account($acct, '架空競合科目', 'liability', false, false, false)" denied
+
 sql -At <<'SQL'
 select 'NG: ' || label || coalesce(' (' || detail || ')', '') from tests.results where not passed order by id;
 select format('合計 %s / 成功 %s / 失敗 %s', count(*), count(*) filter (where passed),

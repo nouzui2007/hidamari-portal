@@ -44,6 +44,11 @@ insert into allowed values
   ('accounting.create_fiscal_year(integer)'),
   ('accounting.list_account_names()'), ('accounting.list_activity_names()'),
   ('accounting.list_business_partner_names()'), ('accounting.list_user_names()'),
+  ('accounting.create_entry(uuid,date,jsonb)'), ('accounting.correct_entry(bigint,uuid,date,jsonb)'),
+  ('accounting.update_entry(bigint,integer,date,jsonb)'), ('accounting.cancel_entry(bigint,integer,text)'),
+  ('accounting.register_settlement_entry(uuid,date,jsonb)'),
+  ('accounting.link_settlement(bigint,bigint,bigint)'), ('accounting.unlink_settlement(bigint)'),
+  ('accounting.close_month(date)'), ('accounting.reopen_month(date,text)'), ('accounting.list_open_items(date)'),
   ('private.is_active_self()'), ('private.is_usable()'), ('private.has_role(text[])'), ('private.is_admin()');
 create temp view actual as
   select f.oid::regprocedure as f from pg_proc f join pg_namespace n on n.oid = f.pronamespace
