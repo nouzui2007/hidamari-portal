@@ -3,6 +3,8 @@
 
 -- このロールが今後作る関数に PUBLIC の実行権限を付けない(in schema を付けると外せない)
 alter default privileges revoke execute on functions from public;
+-- Supabaseが public の関数に付ける既定の実行権限も外す
+alter default privileges in schema public revoke execute on functions from anon, authenticated, service_role;
 
 create schema if not exists accounting;
 create schema if not exists private; -- 内部関数。APIに公開しない
@@ -362,6 +364,14 @@ declare v_id bigint;
 begin
   perform private.require_role(array['accountant']);
   perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('accounting.fiscal_years'));
+  if p_year is null
+     or p_year not between 2024 and extract(year from now() at time zone 'Asia/Tokyo') + 1 then
+    raise exception '年度は2024年度から翌年度までの範囲で指定してください' using errcode = '23514';
+  end if;
+  if exists (select 1 from accounting.fiscal_years f
+             where f.year = p_year + 1 and f.status = 'closed') then
+    raise exception '決算確定した年度より前の年度は作成できません' using errcode = '23514';
+  end if;
   -- 最初の1件を除き、既存の年度に連続する年だけ作れる(重複は unique 制約で拒否する)
   if exists (select 1 from accounting.fiscal_years)
      and not exists (select 1 from accounting.fiscal_years f
@@ -514,12 +524,12 @@ begin
   end loop;
 end $$;
 
--- 利用者と権限の履歴は管理者だけ。ほかは会計・閲覧
+-- 会計の履歴(権限を除く)は会計・閲覧。それ以外はすべて管理者だけ
 create policy split_select on accounting.audit_log for select to authenticated
   using (
-    case when table_name in ('public.profiles', 'accounting.member_roles')
-      then (select private.is_admin())
-      else (select private.has_role(array['accountant', 'viewer']))
+    case when table_name like 'accounting.%' and table_name <> 'accounting.member_roles'
+      then (select private.has_role(array['accountant', 'viewer']))
+      else (select private.is_admin())
     end
   );
 

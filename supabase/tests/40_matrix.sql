@@ -4,6 +4,9 @@ insert into tests.users values ('probe', '00000000-0000-0000-0000-000000000099')
 insert into auth.users values (tests.uid('probe'));
 insert into public.profiles (id, display_name) values (tests.uid('probe'), 'テストprobe');
 
+-- accounting 以外の履歴は管理者だけに見えることを確認するための架空の行
+insert into accounting.audit_log (action, table_name) values ('insert', 'other.sample');
+
 create table tests.states (
   seq serial, roles text[], is_admin boolean, cond text,
   -- 期待値: all=全件, own=自分の行だけ, 0=見えない
@@ -64,8 +67,8 @@ begin
         ('accounting.activities', 'true', s.books),
         ('accounting.grants', 'true', s.books),
         ('accounting.fiscal_years', 'true', s.books),
-        ('accounting.audit_log', $q$table_name in ('public.profiles','accounting.member_roles')$q$, s.audit_user),
-        ('accounting.audit_log', $q$table_name not in ('public.profiles','accounting.member_roles')$q$, s.audit_other)
+        ('accounting.audit_log', $q$(table_name not like 'accounting.%' or table_name = 'accounting.member_roles')$q$, s.audit_user),
+        ('accounting.audit_log', $q$(table_name like 'accounting.%' and table_name <> 'accounting.member_roles')$q$, s.audit_other)
       ) v(tbl, cond, expect)
     loop
       execute format('select count(*) from %s where %s', r.tbl, r.cond) into total;

@@ -16,7 +16,17 @@
       insert into public.profiles (id, display_name, is_admin, must_change_password)
       values ('<ユーザーID>', '<表示名>', true, false);
       ```
-   3. 副の管理者も同じ方法で作る(管理者用の機能ができるまで)。会計の権限は、もう一方の管理者が `accounting.set_user_roles` で付ける。
+   3. 副の管理者も同じ方法で作る(管理者用の機能ができるまで)。
+7. **会計の権限を付ける**: 自分の権限は変えられないため、もう一方の管理者が行う。順序は次のとおり。
+   1. 正・副の管理者の profiles を作る(手順6)。
+   2. 付ける側の管理者がログインし、下の「実JWTでの aal1 / aal2 確認」の1〜3でTOTPを登録・検証して aal2 のトークンを得る。
+   3. そのトークンで相手の権限を付ける(ヘッダー `apikey`、`Authorization: Bearer <aal2のトークン>`、`Content-Profile: accounting`)。
+      `POST $URL/rest/v1/rpc/set_user_roles`
+      ```json
+      {"p_user_id":"<相手のユーザーID>","p_roles":["accountant"]}
+      ```
+      `p_roles` は指定した内容に置き換わる。
+   4. 権限を付けられた利用者もTOTPを登録し、aal2で確認する。
 
 ## 確認項目
 - [ ] `select version();` の結果とテストした版が合っている

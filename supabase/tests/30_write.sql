@@ -16,6 +16,11 @@ select tests.lives('会計: 取引先変更', $$select accounting.update_partner
 select tests.lives('会計: 活動追加', $$select accounting.create_activity('架空講座')$$);
 select tests.lives('会計: 停止する活動', $$select accounting.update_activity(accounting.create_activity('旧講座'),'旧講座',true)$$);
 select tests.lives('会計: 助成金追加と変更', $$select accounting.update_grant(accounting.create_grant('架空助成'),'架空助成2')$$);
+-- 最初の1件も範囲外は拒否(上限は日本時間の今年+1)
+select tests.throws('最初の年度: 2023は不可', 'select accounting.create_fiscal_year(2023)', '23514');
+select tests.throws('最初の年度: 今年+2は不可', format('select accounting.create_fiscal_year(%s)',
+  extract(year from now() at time zone 'Asia/Tokyo')::int + 2), '23514');
+select tests.throws('年度の指定なしは不可', 'select accounting.create_fiscal_year(null)', '23514');
 select tests.lives('会計: 年度作成', 'select accounting.create_fiscal_year(2027)');
 select tests.eq('年度の期末はうるう日', $$select count(*) from accounting.fiscal_years
   where start_date = '2027-03-01' and end_date = '2028-02-29' and status = 'open'$$, 1);
@@ -81,8 +86,22 @@ select tests.lives('紐付けなしの個人は複数可', $$select accounting.c
 -- 年度の連続(2027は作成済み)
 select tests.throws('離れた後の年度は不可', 'select accounting.create_fiscal_year(2029)', '23514');
 select tests.throws('離れた前の年度は不可', 'select accounting.create_fiscal_year(2025)', '23514');
-select tests.lives('次の年度', 'select accounting.create_fiscal_year(2028)');
 select tests.lives('前の年度', 'select accounting.create_fiscal_year(2026)');
+select tests.lives('さらに前の年度', 'select accounting.create_fiscal_year(2025)');
+select tests.lives('翌年度まで続けて作れる', format('select accounting.create_fiscal_year(%s)', y))
+  from generate_series(2028, extract(year from now() at time zone 'Asia/Tokyo')::int + 1) y;
+select tests.throws('上限の次は不可', format('select accounting.create_fiscal_year(%s)',
+  extract(year from now() at time zone 'Asia/Tokyo')::int + 2), '23514');
+reset role;
+
+-- 決算確定した年度の前には作れない(確定の関数はまだないので所有者が直接設定する)
+update accounting.fiscal_years set status = 'closed' where year = 2025;
+select tests.login('accountant'); set role authenticated;
+select tests.throws('確定年度の前は不可', 'select accounting.create_fiscal_year(2024)', '23514');
+reset role;
+update accounting.fiscal_years set status = 'open' where year = 2025;
+select tests.login('accountant'); set role authenticated;
+select tests.lives('未確定なら前の年度を作れる', 'select accounting.create_fiscal_year(2024)');
 reset role;
 
 -- 会計以外はマスタを書けない

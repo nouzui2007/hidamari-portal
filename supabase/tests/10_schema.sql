@@ -65,6 +65,14 @@ select tests.eq('新しい関数は既定で実行不可', $$select
    or has_function_privilege('authenticated','accounting.zz_probe()','EXECUTE'))::int $$, 0);
 drop function accounting.zz_probe();
 
+set role migrator;
+create function public.zz_probe() returns int language sql set search_path = '' as 'select 1';
+reset role;
+select tests.eq('publicの新しい関数も既定で実行不可', $$
+  select count(*) from unnest(array['anon','authenticated','service_role']) r
+  where has_function_privilege(r, 'public.zz_probe()', 'EXECUTE') $$, 0);
+drop function public.zz_probe();
+
 -- 初期科目
 select tests.eq('科目は46件', 'select count(*) from accounting.accounts', 46);
 select tests.eq('資産9', $$select count(*) from accounting.accounts where category='asset'$$, 9);
