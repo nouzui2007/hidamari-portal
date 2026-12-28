@@ -91,6 +91,13 @@ as $$
   where s.original_line_id = p_line_id or s.settling_line_id = p_line_id
 $$;
 
+create function private.has_active_correction(p_entry_id bigint) returns boolean
+language sql stable set search_path = ''
+as $$
+  select exists (select 1 from accounting.journal_entries e
+                 where e.corrects_entry_id = p_entry_id and e.status = 'active')
+$$;
+
 create function private.check_entry() returns trigger
 language plpgsql set search_path = ''
 as $$
@@ -106,7 +113,15 @@ begin
                    and new.entry_date between f.start_date and f.end_date) then
     raise exception '発生日が年度の期間外です' using errcode = '23514';
   end if;
+  -- 移行データを追加できるのは、切替確定前で、取込の対象期間だけ
+  if tg_op = 'INSERT' and new.is_migrated
+     and (private.switchover_confirmed() or new.entry_date > date '2027-02-28') then
+    raise exception '移行データは切替確定前の2027年2月28日以前だけ追加できます' using errcode = '23514';
+  end if;
   if tg_op = 'UPDATE' then
+    if private.has_active_correction(old.id) then
+      raise exception '訂正伝票がある伝票は変更・取消できません' using errcode = '23514';
+    end if;
     if old.status = 'cancelled' then
       raise exception '取消した伝票は変更できません' using errcode = '23514';
     end if;
@@ -161,6 +176,24 @@ end $$;
 
 create trigger check_line before insert or update on accounting.journal_lines
   for each row execute function private.check_line();
+
+-- 訂正伝票がある元の伝票は、明細の追加・変更・削除もできない
+create function private.check_corrected() returns trigger
+language plpgsql set search_path = ''
+as $$
+begin
+  if (tg_op <> 'INSERT' and private.has_active_correction(old.entry_id))
+     or (tg_op <> 'DELETE' and private.has_active_correction(new.entry_id)) then
+    raise exception '訂正伝票がある伝票は変更・取消できません' using errcode = '23514';
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end $$;
+
+create trigger check_corrected before insert or update or delete on accounting.journal_lines
+  for each row execute function private.check_corrected();
 
 create function private.assert_balanced(p_entry_id bigint) returns void
 language plpgsql set search_path = ''
@@ -363,15 +396,19 @@ declare
   v_id bigint;
   v_ids bigint[] := '{}';
   v_keep bigint[];
+  v_old accounting.journal_lines;
 begin
   if p_lines is null or jsonb_typeof(p_lines) <> 'array' or jsonb_array_length(p_lines) = 0
      or exists (select 1 from jsonb_array_elements(p_lines) x where jsonb_typeof(x) <> 'object') then
     raise exception '明細がありません' using errcode = '23514';
   end if;
 
-  -- 科目の区分などの変更と競合しないよう、使う科目をロックする
+  -- 科目の区分や使用停止の変更と競合しないよう、使う科目と活動をロックする
   perform 1 from accounting.accounts
     where id in (select (x ->> 'account_id')::bigint from jsonb_array_elements(p_lines) x)
+    order by id for share;
+  perform 1 from accounting.activities
+    where id in (select (x ->> 'activity_id')::bigint from jsonb_array_elements(p_lines) x)
     order by id for share;
 
   select coalesce(array_agg((x ->> 'id')::bigint), '{}') into v_keep
@@ -398,6 +435,20 @@ begin
       raise exception '金額は円の正の整数で指定してください' using errcode = '23514';
     end if;
     v_id := (v_line ->> 'id')::bigint;
+    -- 使用停止の科目・活動は、新しい明細と、科目・活動を変える明細では使えない。
+    -- 消込の行は、過去の債権債務を消せるよう停止科目でもよい。
+    select * into v_old from accounting.journal_lines where id = v_id;
+    if (v_id is null or v_old.account_id is distinct from (v_line ->> 'account_id')::bigint)
+       and coalesce(v_line -> 'settles', '[]'::jsonb) = '[]'::jsonb
+       and exists (select 1 from accounting.accounts
+                   where id = (v_line ->> 'account_id')::bigint and is_disabled) then
+      raise exception '使用停止の科目は使えません' using errcode = '23514';
+    end if;
+    if (v_id is null or v_old.activity_id is distinct from (v_line ->> 'activity_id')::bigint)
+       and exists (select 1 from accounting.activities
+                   where id = (v_line ->> 'activity_id')::bigint and is_disabled) then
+      raise exception '使用停止の活動は使えません' using errcode = '23514';
+    end if;
     if v_id is null then
       insert into accounting.journal_lines (
         entry_id, line_no, side, account_id, amount, tax_category,
@@ -729,9 +780,9 @@ begin
   if v_status is null then
     raise exception 'この月は締めていません' using errcode = 'P0002';
   end if;
-  -- 決算確定した年度の解除は「会計かつ管理者」だけ
+  -- 決算確定の解除の機能ができるまで(第2段階)、確定した年度の締めは解除しない
   if v_status = 'closed' then
-    perform private.require_admin();
+    raise exception '決算確定した年度の締めは解除できません' using errcode = '23514';
   end if;
   update accounting.month_closings
      set reopened_at = now(), reopened_by = auth.uid(), reopen_reason = v_reason

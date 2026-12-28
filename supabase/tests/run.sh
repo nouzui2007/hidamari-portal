@@ -114,6 +114,36 @@ race '登録の最中の科目区分の変更は拒否' \
      jsonb_build_object('side','debit','account_id',$acct,'amount',1), tests.line('credit','cash',1)))" \
   "select accounting.update_account($acct, '架空競合科目', 'liability', false, false, false)" denied
 
+# 消込と取消・締めの競合。日付ごとに債権と入金を用意する
+setup_pair() { # $1: 債権の日付, $2: 入金の日付。original, pay, sale_id を設定する
+  as_accountant "$(entry '' "$1" accounts_receivable sales)" 0 | sql -o /dev/null
+  as_accountant "$(entry '' "$2" cash accounts_receivable)" 0 | sql -o /dev/null
+  original=$(last_line "$1" debit)
+  pay=$(last_line "$2" credit)
+  sale_id=$(sql -At -c "select entry_id from accounting.journal_lines where id = $original")
+}
+linked() { echo "(select count(*) from accounting.settlements where original_line_id = $1)"; }
+
+setup_pair 2028-01-01 2028-01-02
+race '消込の最中の取消は拒否' "select accounting.link_settlement($original, $pay, 100)" \
+  "select accounting.cancel_entry($sale_id, 1, '架空')" denied
+check '消込が残り伝票は有効' "select $(linked $original) = 1 and status = 'active' from accounting.journal_entries where id = $sale_id"
+
+setup_pair 2028-01-03 2028-01-04
+race '取消の最中の消込は拒否' "select accounting.cancel_entry($sale_id, 1, '架空')" \
+  "select accounting.link_settlement($original, $pay, 100)" denied
+check '取消した伝票に消込がない' "select $(linked $original) = 0 and status = 'cancelled' from accounting.journal_entries where id = $sale_id"
+
+setup_pair 2028-01-05 2028-01-06
+race '消込の最中の締めは消込の後に通る' "select accounting.link_settlement($original, $pay, 100)" \
+  "select accounting.close_month('2028-01-01')" ok
+check '締めの前の消込は残る' "select $(linked $original) = 1"
+
+setup_pair 2028-02-01 2028-02-02
+race '締めの最中の消込は拒否' "select accounting.close_month('2028-02-01')" \
+  "select accounting.link_settlement($original, $pay, 100)" denied
+check '締めた月に消込がない' "select $(linked $original) = 0"
+
 sql -At <<'SQL'
 select 'NG: ' || label || coalesce(' (' || detail || ')', '') from tests.results where not passed order by id;
 select format('合計 %s / 成功 %s / 失敗 %s', count(*), count(*) filter (where passed),

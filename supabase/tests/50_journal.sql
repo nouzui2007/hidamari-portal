@@ -164,12 +164,14 @@ select tests.lives('対応付け直し', $$update tests.fx set id = accounting.l
   tests.lid('sale','debit'), tests.lid('fix','credit'), 500) where name = 'st'$$);
 
 -- 締め(5月)
+select tests.lives('締めの外の伝票', $$insert into tests.fx select 'early5', accounting.create_entry(
+  gen_random_uuid(), '2027-04-15', tests.pair('cash','bank_1',1))$$);
 select tests.lives('5月を締める', $$select accounting.close_month('2027-05-15')$$);
 select tests.throws('二重の締め', $$select accounting.close_month('2027-05-01')$$, '23505');
 select tests.throws('締め月: ' || label, q, '23514') from (values
   ('登録', $$select accounting.create_entry(gen_random_uuid(), '2027-05-31', tests.pair('cash','bank_1',1))$$),
   ('変更', $$select accounting.update_entry(tests.fx('fix'), 1, '2027-05-20', tests.pair('sales','accounts_receivable',600))$$),
-  ('締め月へ日付変更', $$select accounting.update_entry(tests.fx('sale'), 2, '2027-05-01', '[]')$$),
+  ('締め月へ日付変更', $$select accounting.update_entry(tests.fx('early5'), 1, '2027-05-01', '[]')$$),
   ('締め月から日付変更', $$select accounting.update_entry(tests.fx('fix'), 1, '2027-06-01', '[]')$$),
   ('取消', $$select accounting.cancel_entry(tests.fx('fix'), 1, '理由')$$),
   ('対応付け', $$select accounting.link_settlement(tests.lid('sale','debit'), tests.lid('fix','credit'), 1)$$),
@@ -221,11 +223,11 @@ select tests.throws('決算確定: ' || label, q, '23514') from (values
   ('登録', $$select accounting.create_entry(gen_random_uuid(), '2027-01-15', tests.pair('cash','bank_1',1))$$),
   ('変更', $$select accounting.update_entry(tests.fx('feb'), 1, '2027-02-15', tests.pair('cash','bank_1',3))$$),
   ('取消', $$select accounting.cancel_entry(tests.fx('feb'), 1, '理由')$$)) v(label, q);
-select tests.throws('決算確定年度の解除は会計だけでは不可', $$select accounting.reopen_month('2027-02-01', '理由')$$);
+select tests.throws('決算確定年度の解除は会計だけでは不可', $$select accounting.reopen_month('2027-02-01', '理由')$$, '23514');
 reset role;
 insert into accounting.member_roles values (tests.uid('admin'), 'accountant');
 select tests.login('admin'); set role authenticated;
-select tests.lives('会計かつ管理者は解除できる', $$select accounting.reopen_month('2027-02-01', '架空の理由')$$);
+select tests.throws('会計かつ管理者でも解除できない', $$select accounting.reopen_month('2027-02-01', '架空の理由')$$, '23514');
 reset role;
 delete from accounting.member_roles where user_id = tests.uid('admin');
 update accounting.fiscal_years set status = 'open' where year = 2026;
@@ -280,6 +282,117 @@ select tests.lives('移行経路: 切替確定前は移行データを全消去�
   delete from accounting.journal_lines where entry_id in (tests.fx('mig'), tests.fx('mig2'));
   delete from accounting.journal_entries where is_migrated;
   set constraints all immediate; end $$ $q$);
+
+-- 訂正伝票がある元の伝票
+select tests.login('accountant'); set role authenticated;
+select tests.lives('元の伝票', $$insert into tests.fx select 'org', accounting.create_entry(
+  gen_random_uuid(), '2027-09-01', tests.pair('cash','bank_1',30))$$);
+select tests.lives('その訂正', $$insert into tests.fx select 'org_fix', accounting.correct_entry(
+  tests.fx('org'), gen_random_uuid(), '2027-09-02', tests.pair('bank_1','cash',30))$$);
+select tests.throws('訂正のある伝票は取消不可', $$select accounting.cancel_entry(tests.fx('org'), 1, '理由')$$, '23514');
+select tests.throws('訂正のある伝票は変更不可', $$select accounting.update_entry(tests.fx('org'), 1, '2027-09-01',
+  tests.pair('cash','bank_1',31))$$, '23514');
+reset role;
+select tests.throws('所有者: 訂正のある伝票は変更不可', $$update accounting.journal_entries set entry_date = '2027-09-03'
+  where id = tests.fx('org')$$, '23514');
+select tests.throws('所有者: 訂正のある伝票の明細は変更不可', $$update accounting.journal_lines set note = 'x'
+  where entry_id = tests.fx('org')$$, '23514');
+select tests.throws('所有者: 訂正のある伝票の明細は削除不可', $$delete from accounting.journal_lines
+  where entry_id = tests.fx('org')$$, '23514');
+select tests.login('accountant'); set role authenticated;
+select tests.lives('訂正を取消す', $$select accounting.cancel_entry(tests.fx('org_fix'), 1, '架空')$$);
+select tests.lives('訂正がなくなれば元を取消せる', $$select accounting.cancel_entry(tests.fx('org'), 1, '架空')$$);
+
+-- 使用停止の科目と活動
+select tests.lives('架空の科目と活動', $$insert into tests.fx values
+  ('off_acct', accounting.create_account('架空停止科目','asset',false,true)),
+  ('off_act', accounting.create_activity('架空停止活動'))$$);
+reset role;
+create function tests.off_lines(p_note text, p_ids boolean) returns jsonb language sql stable security definer as $$
+  select jsonb_build_array(
+    jsonb_build_object('side','debit','account_id',tests.fx('off_acct'),'amount',40,
+      'partner_id',tests.fx('partner'),'activity_id',tests.fx('off_act'),'note',p_note)
+      || case when p_ids then jsonb_build_object('id', tests.lid('off','debit')) else '{}' end,
+    tests.line('credit','cash',40)
+      || case when p_ids then jsonb_build_object('id', tests.lid('off','credit')) else '{}' end)
+$$;
+grant execute on function tests.off_lines(text, boolean) to authenticated;
+select tests.login('accountant'); set role authenticated;
+select tests.lives('停止前は使える', $$insert into tests.fx select 'off', accounting.create_entry(
+  gen_random_uuid(), '2027-09-05', tests.off_lines('', false))$$);
+select tests.lives('停止する', $$select accounting.update_account(tests.fx('off_acct'),'架空停止科目','asset',false,true,true),
+  accounting.update_activity(tests.fx('off_act'),'架空停止活動',true)$$);
+select tests.throws('停止科目は新規の明細で不可', $$select accounting.create_entry(gen_random_uuid(), '2027-09-06',
+  jsonb_build_array(jsonb_build_object('side','debit','account_id',tests.fx('off_acct'),'amount',1,'partner_id',tests.fx('partner')),
+    tests.line('credit','cash',1)))$$, '23514');
+select tests.throws('停止活動は新規の明細で不可', $$select accounting.create_entry(gen_random_uuid(), '2027-09-06',
+  tests.pair('cash','bank_1',1, jsonb_build_object('activity_id', tests.fx('off_act'))))$$, '23514');
+select tests.throws('停止科目へ変える明細は不可', $$select accounting.update_entry(tests.fx('off'), 1, '2027-09-05',
+  jsonb_build_array(
+    (tests.off_lines('', true) -> 0),
+    (tests.off_lines('', true) -> 1) || jsonb_build_object('account_id', tests.fx('off_acct'), 'partner_id', tests.fx('partner'))))$$, '23514');
+select tests.throws('停止活動へ変える明細は不可', $$select accounting.update_entry(tests.fx('off'), 1, '2027-09-05',
+  jsonb_build_array(
+    (tests.off_lines('', true) -> 0),
+    (tests.off_lines('', true) -> 1) || jsonb_build_object('activity_id', tests.fx('off_act'))))$$, '23514');
+select tests.lives('科目・活動を変えない明細は変更できる', $$select accounting.update_entry(tests.fx('off'), 1,
+  '2027-09-05', tests.off_lines('架空の備考', true))$$);
+select tests.lives('停止科目の債権は消込できる', $$select accounting.register_settlement_entry(gen_random_uuid(), '2027-09-07',
+  jsonb_build_array(tests.line('debit','cash',40),
+    jsonb_build_object('side','credit','account_id',tests.fx('off_acct'),'amount',40,'partner_id',tests.fx('partner'),
+      'settles', jsonb_build_array(jsonb_build_object('line_id', tests.lid('off','debit'), 'amount', 40)))))$$);
+select tests.throws('空の settles では停止科目を使えない', $$select accounting.register_settlement_entry(gen_random_uuid(), '2027-09-07',
+  jsonb_build_array(tests.line('debit','cash',1),
+    jsonb_build_object('side','credit','account_id',tests.fx('off_acct'),'amount',1,'partner_id',tests.fx('partner'),
+      'settles', '[]'::jsonb)))$$, '23514');
+reset role;
+
+-- 移行データの追加の条件
+select tests.throws('移行データは2027-03-01以降に追加できない', $$insert into accounting.journal_entries
+  (fiscal_year_id, entry_number, entry_date, source, is_migrated)
+  select id, 900, '2027-03-01', 'migration', true from accounting.fiscal_years where year = 2027$$, '23514');
+update accounting.fiscal_years set switchover_confirmed = true where year = 2026;
+select tests.throws('切替確定後は移行データを追加できない', $$insert into accounting.journal_entries
+  (fiscal_year_id, entry_number, entry_date, source, is_migrated)
+  select id, 900, '2027-02-28', 'migration', true from accounting.fiscal_years where year = 2026$$, '23514');
+update accounting.fiscal_years set switchover_confirmed = false where year = 2026;
+
+-- 未消込の差引は、科目・取引先ごとの残高と一致する(負債を含む、複数の基準日)
+select tests.login('accountant'); set role authenticated;
+select tests.lives('未払金の計上', $$insert into tests.fx select 'buy', accounting.create_entry(
+  gen_random_uuid(), '2027-04-05', tests.pair('supplies','accounts_payable',900))$$);
+select tests.lives('別の取引先の未払金', $$select accounting.create_entry(gen_random_uuid(), '2027-06-15',
+  tests.pair('supplies','accounts_payable',70, jsonb_build_object('partner_id', tests.fx('partner2'))))$$);
+select tests.lives('未払金の一部支払', $$select accounting.register_settlement_entry(gen_random_uuid(), '2027-07-05',
+  jsonb_build_array(tests.line('debit','accounts_payable',350, jsonb_build_object('settles',
+      jsonb_build_array(jsonb_build_object('line_id', tests.lid('buy','credit'), 'amount', 350)))),
+    tests.line('credit','bank_1',350)))$$);
+select tests.lives('前受金(未消込のまま)', $$select accounting.create_entry(gen_random_uuid(), '2027-08-01',
+  tests.pair('bank_1','advance_received',120))$$);
+reset role;
+create function tests.open_mismatch(p_as_of date) returns bigint language sql as $$
+  with book as (
+    select l.account_id, l.partner_id,
+           sum(case l.side when 'debit' then l.amount else -l.amount end) as net
+      from accounting.journal_lines l
+      join accounting.journal_entries e on e.id = l.entry_id
+      join accounting.accounts a on a.id = l.account_id
+     where a.is_reconcilable and e.status = 'active' and e.entry_date <= p_as_of
+     group by 1, 2
+  ), open as (
+    select account_id, partner_id,
+           sum(case side when 'debit' then remaining_amount else -remaining_amount end) as net
+      from accounting.list_open_items(p_as_of) group by 1, 2
+  )
+  select count(*) from book full join open using (account_id, partner_id)
+   where coalesce(book.net, 0) <> coalesce(open.net, 0)
+$$;
+select tests.login('accountant');
+select tests.eq('未消込の差引=残高: ' || d, format('select tests.open_mismatch(%L)', d), 0)
+from unnest(array['2025-04-30','2027-04-09','2027-04-30','2027-05-09','2027-05-31','2027-06-30',
+                  '2027-07-04','2027-07-05','2027-07-31','2027-09-30','2028-02-29']) d;
+select tests.eq('負債の未消込がある', $$select sum(remaining_amount)::bigint from accounting.list_open_items('2027-07-31')
+  where account_id = tests.acc('accounts_payable')$$, 620);
 
 -- 分離レベル
 begin isolation level repeatable read;
