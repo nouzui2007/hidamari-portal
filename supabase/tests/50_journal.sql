@@ -96,7 +96,7 @@ select tests.throws('他の伝票の明細IDは不可', $$select accounting.upda
 select tests.throws('取消の理由は必須', $$select accounting.cancel_entry(tests.fx('march'), 2, E' \u3000')$$, '23514');
 select tests.lives('取消', $$select accounting.cancel_entry(tests.fx('march'), 2, '架空の理由')$$);
 select tests.throws('取消後は変更不可', $$select accounting.update_entry(tests.fx('march'), 3, '2027-03-03', tests.pair('cash','bank_1',7))$$, '23514');
-select tests.throws('取消後は訂正不可', $$select accounting.correct_entry(tests.fx('march'), 3, 0, gen_random_uuid(), '2027-03-03', tests.pair('cash','bank_1',7))$$, '23514');
+select tests.throws('取消後は訂正不可', $$select accounting.correct_entry(tests.fx('march'), 3, gen_random_uuid(), '2027-03-03', tests.pair('cash','bank_1',7))$$, '23514');
 
 -- 消込 (a) 入出金と同時
 select tests.lives('一部入金', $$insert into tests.fx select 'recv1', accounting.register_settlement_entry(
@@ -134,7 +134,7 @@ select tests.lives('消込済みでも備考と区分は変更できる', $$sele
 
 -- 消込 (b) 既存の明細
 select tests.lives('訂正仕訳(元の伝票を参照)', $$insert into tests.fx select 'fix', accounting.correct_entry(tests.fx('sale'),
-  tests.ver('sale'), 0, gen_random_uuid(), '2027-05-20', tests.pair('sales','accounts_receivable',600))$$);
+  tests.ver('sale'), gen_random_uuid(), '2027-05-20', tests.pair('sales','accounts_receivable',600))$$);
 select tests.eq('訂正元が残る', $$select count(*) from accounting.journal_entries
   where id = tests.fx('fix') and corrects_entry_id = tests.fx('sale')$$, 1);
 select tests.lives('引数の順によらず対応付ける', $$insert into tests.fx select 'st', accounting.link_settlement(
@@ -180,7 +180,7 @@ select tests.lives('元が締め月でも翌月に消込できる', $$select acc
   tests.pair('bank_1','accounts_receivable',100, jsonb_build_object('settles',
     jsonb_build_array(jsonb_build_object('line_id', tests.lid('sale','debit'), 'amount', 100)))))$$);
 select tests.lives('締め月の伝票の訂正は当月に登録', $$select accounting.correct_entry(tests.fx('fix'),
-  tests.ver('fix'), 0, gen_random_uuid(), '2027-06-02', tests.pair('cash','bank_1',1))$$);
+  tests.ver('fix'), gen_random_uuid(), '2027-06-02', tests.pair('cash','bank_1',1))$$);
 select tests.throws('解除の理由は必須', $$select accounting.reopen_month('2027-05-01', '')$$, '23514');
 select tests.throws('締めていない月の解除', $$select accounting.reopen_month('2027-06-01', '理由')$$, 'P0002');
 select tests.lives('解除', $$select accounting.reopen_month('2027-05-01', '架空の理由')$$);
@@ -258,7 +258,7 @@ select tests.login('accountant'); set role authenticated;
 select tests.throws('切替確定前の移行データ: ' || label, q, '23514') from (values
   ('変更', $$select accounting.update_entry(tests.fx('mig'), 1, '2025-04-01', tests.pair('accounts_receivable','sales',20))$$),
   ('取消', $$select accounting.cancel_entry(tests.fx('mig'), 1, '理由')$$),
-  ('訂正', $$select accounting.correct_entry(tests.fx('mig'), 1, 0, gen_random_uuid(), '2027-06-20', tests.pair('cash','bank_1',1))$$),
+  ('訂正', $$select accounting.correct_entry(tests.fx('mig'), 1, gen_random_uuid(), '2027-06-20', tests.pair('cash','bank_1',1))$$),
   ('対応付け', $$select accounting.link_settlement(tests.lid('mig','debit'), tests.lid('fix','credit'), 1)$$),
   ('解除', $$select accounting.unlink_settlement((select id from accounting.settlements where amount = 5))$$)) v(label, q);
 reset role;
@@ -288,9 +288,9 @@ select tests.login('accountant'); set role authenticated;
 select tests.lives('元の伝票', $$insert into tests.fx select 'org', accounting.create_entry(
   gen_random_uuid(), '2027-09-01', tests.pair('cash','bank_1',30))$$);
 select tests.lives('その訂正', $$insert into tests.fx select 'org_fix', accounting.correct_entry(
-  tests.fx('org'), 1, 0, gen_random_uuid(), '2027-09-02', tests.pair('bank_1','cash',30))$$);
-select tests.throws('訂正のある伝票は取消不可', $$select accounting.cancel_entry(tests.fx('org'), 1, '理由')$$, '23514');
-select tests.throws('訂正のある伝票は変更不可', $$select accounting.update_entry(tests.fx('org'), 1, '2027-09-01',
+  tests.fx('org'), 1, gen_random_uuid(), '2027-09-02', tests.pair('bank_1','cash',30))$$);
+select tests.throws('訂正のある伝票は取消不可', $$select accounting.cancel_entry(tests.fx('org'), tests.ver('org'), '理由')$$, '23514');
+select tests.throws('訂正のある伝票は変更不可', $$select accounting.update_entry(tests.fx('org'), tests.ver('org'), '2027-09-01',
   tests.pair('cash','bank_1',31))$$, '23514');
 reset role;
 select tests.throws('所有者: 訂正のある伝票は変更不可', $$update accounting.journal_entries set entry_date = '2027-09-03'
@@ -301,7 +301,7 @@ select tests.throws('所有者: 訂正のある伝票の明細は削除不可', 
   where entry_id = tests.fx('org')$$, '23514');
 select tests.login('accountant'); set role authenticated;
 select tests.lives('訂正を取消す', $$select accounting.cancel_entry(tests.fx('org_fix'), 1, '架空')$$);
-select tests.lives('訂正がなくなれば元を取消せる', $$select accounting.cancel_entry(tests.fx('org'), 1, '架空')$$);
+select tests.lives('訂正がなくなれば元を取消せる', $$select accounting.cancel_entry(tests.fx('org'), tests.ver('org'), '架空')$$);
 
 -- 使用停止の科目と活動
 select tests.lives('架空の科目と活動', $$insert into tests.fx values
@@ -371,24 +371,22 @@ $f$;
 select tests.throws('停止科目: 消込が行の金額に満たない', pg_temp.settle(30, 1, null), '23514');
 select tests.throws('停止活動: 元の明細と違う活動', pg_temp.settle(10, 10, tests.fx('off_act2')), '23514');
 select tests.lives('元の明細と同じ停止活動の消込', pg_temp.settle(10, 10, tests.fx('off_act')));
-select tests.throws('訂正: 元にない停止科目は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, 0, gen_random_uuid(), '2027-09-12',
+select tests.throws('訂正: 元にない停止科目は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, gen_random_uuid(), '2027-09-12',
   jsonb_build_array(jsonb_build_object('side','debit','account_id',tests.fx('off_acct2'),'amount',1,'business_category','common'),
     tests.line('credit','cash',1)))$$, '23514');
-select tests.throws('訂正: 元にない停止活動は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, 0, gen_random_uuid(), '2027-09-12',
+select tests.throws('訂正: 元にない停止活動は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, gen_random_uuid(), '2027-09-12',
   tests.pair('cash','bank_1',1, jsonb_build_object('activity_id', tests.fx('off_act2'))))$$, '23514');
-select tests.throws('訂正: 元より前の日付は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, 0, gen_random_uuid(), '2027-09-09',
+select tests.throws('訂正: 元より前の日付は不可', $$select accounting.correct_entry(tests.fx('off2'), 1, gen_random_uuid(), '2027-09-09',
   tests.pair('cash','bank_1',1))$$, '23514');
-select tests.throws('訂正: 版が違う', $$select accounting.correct_entry(tests.fx('off2'), 2, 0, gen_random_uuid(), '2027-09-10',
-  tests.pair('cash','bank_1',1))$$, 'PT409');
-select tests.throws('訂正: 件数が違う', $$select accounting.correct_entry(tests.fx('off2'), 1, 1, gen_random_uuid(), '2027-09-10',
+select tests.throws('訂正: 版が違う', $$select accounting.correct_entry(tests.fx('off2'), 2, gen_random_uuid(), '2027-09-10',
   tests.pair('cash','bank_1',1))$$, 'PT409');
 select tests.lives('訂正: 元の停止科目と活動は使える(同じ日)', $$insert into tests.fx select 'off2_fix', accounting.correct_entry(
-  tests.fx('off2'), 1, 0, '30000000-0000-0000-0000-000000000001', '2027-09-10', jsonb_build_array(
+  tests.fx('off2'), 1, '30000000-0000-0000-0000-000000000001', '2027-09-10', jsonb_build_array(
     jsonb_build_object('side','credit','account_id',tests.fx('off_acct'),'amount',5,'partner_id',tests.fx('partner'),'activity_id',tests.fx('off_act')),
     tests.line('debit','cash',5)))$$);
-select tests.throws('訂正の二重送信は23505', $$select accounting.correct_entry(tests.fx('off2'), 1, 0,
+select tests.throws('訂正の二重送信は23505', $$select accounting.correct_entry(tests.fx('off2'), 1,
   '30000000-0000-0000-0000-000000000001', '2027-09-10', tests.pair('cash','bank_1',5))$$, '23505');
-select tests.throws('訂正の件数が古い', $$select accounting.correct_entry(tests.fx('off2'), 1, 0, gen_random_uuid(), '2027-09-10',
+select tests.throws('訂正の前の版では登録できない', $$select accounting.correct_entry(tests.fx('off2'), 1, gen_random_uuid(), '2027-09-10',
   tests.pair('cash','bank_1',5))$$, 'PT409');
 select tests.throws('訂正の日付を元より前へ変更できない', $$select accounting.update_entry(tests.fx('off2_fix'), 1, '2027-09-09',
   jsonb_build_array(
@@ -397,48 +395,65 @@ select tests.throws('訂正の日付を元より前へ変更できない', $$sel
     tests.line('debit','cash',5, jsonb_build_object('id', tests.lid('off2_fix','debit')))))$$, '23514');
 reset role;
 
--- 訂正のある伝票: 未区分に事業区分を付ける変更だけできる(移行データ)
-begin;
-with e as (
-  insert into accounting.journal_entries (fiscal_year_id, entry_number, entry_date, source, is_migrated)
-  select id, 800, '2027-01-10', 'migration', true from accounting.fiscal_years where year = 2026 returning id)
-insert into tests.fx select 'mig3', id from e;
-insert into accounting.journal_lines (entry_id, line_no, side, account_id, amount) values
-  (tests.fx('mig3'), 1, 'debit', tests.acc('cash'), 60),
-  (tests.fx('mig3'), 2, 'credit', tests.acc('sales'), 60);
-commit;
-create function tests.mig3(p_debit jsonb, p_credit jsonb) returns jsonb language sql stable security definer as $$
-  select jsonb_build_array(
-    tests.line('debit','cash',60, jsonb_build_object('id', tests.lid('mig3','debit')) || p_debit),
-    tests.line('credit','sales',60, jsonb_build_object('id', tests.lid('mig3','credit')) || p_credit))
+-- 訂正の登録・変更・取消で、たどった訂正元すべての版が上がる(A <- B <- C)
+select tests.login('accountant'); set role authenticated;
+select tests.lives('A', $$insert into tests.fx select 'va', accounting.create_entry(gen_random_uuid(), '2027-09-20',
+  tests.pair('cash','bank_1',100))$$);
+select tests.lives('B = Aの訂正', $$insert into tests.fx select 'vb', accounting.correct_entry(tests.fx('va'), 1,
+  gen_random_uuid(), '2027-09-20', tests.pair('bank_1','cash',100))$$);
+select tests.eq('登録で元の版が上がる', $$select tests.ver('va')$$, 2);
+select tests.lives('C = Bの訂正', $$insert into tests.fx select 'vc', accounting.correct_entry(tests.fx('vb'), 1,
+  gen_random_uuid(), '2027-09-20', tests.pair('cash','bank_1',100))$$);
+select tests.eq('訂正の訂正でBが上がる', $$select tests.ver('vb')$$, 2);
+select tests.eq('訂正の訂正でAも上がる', $$select tests.ver('va')$$, 3);
+select tests.throws('訂正の訂正の前に開いたAは競合', $$select accounting.correct_entry(tests.fx('va'), 2,
+  gen_random_uuid(), '2027-09-20', tests.pair('bank_1','cash',100))$$, 'PT409');
+select tests.lives('Cの変更', $$select accounting.update_entry(tests.fx('vc'), 1, '2027-09-21', tests.pair('cash','bank_1',90))$$);
+select tests.eq('変更でAも上がる', $$select tests.ver('va')$$, 4);
+select tests.lives('Cの取消', $$select accounting.cancel_entry(tests.fx('vc'), 2, '架空')$$);
+select tests.eq('取消でAも上がる', $$select tests.ver('va')$$, 5);
+select tests.eq('取消でBも上がる', $$select tests.ver('vb')$$, 4);
+-- 件数が同じでも、訂正が入れ替われば競合する
+select tests.lives('Bを取り消して別の訂正を登録', $$select accounting.cancel_entry(tests.fx('vb'), 4, '架空'),
+  accounting.correct_entry(tests.fx('va'), 6, gen_random_uuid(), '2027-09-20', tests.pair('bank_1','cash',40))$$);
+select tests.throws('入れ替わる前の版は競合', $$select accounting.correct_entry(tests.fx('va'), 5,
+  gen_random_uuid(), '2027-09-20', tests.pair('bank_1','cash',100))$$, 'PT409');
+reset role;
+
+-- 未区分の伝票の訂正(移行データ)
+create function tests.add_unassigned(p_name text, p_year int, p_number int, p_date date) returns void language sql as $$
+  with e as (
+    insert into accounting.journal_entries (fiscal_year_id, entry_number, entry_date, source, is_migrated)
+    select id, p_number, p_date, 'migration', true from accounting.fiscal_years where year = p_year returning id)
+  insert into tests.fx select p_name, id from e;
+  insert into accounting.journal_lines (entry_id, line_no, side, account_id, amount) values
+    (tests.fx(p_name), 1, 'debit', tests.acc('cash'), 60),
+    (tests.fx(p_name), 2, 'credit', tests.acc('sales'), 60);
 $$;
-grant execute on function tests.mig3(jsonb, jsonb) to authenticated;
+create function tests.assigned(p_name text) returns jsonb language sql stable security definer as $$
+  select jsonb_build_array(
+    tests.line('debit','cash',60, jsonb_build_object('id', tests.lid(p_name,'debit'))),
+    tests.line('credit','sales',60, jsonb_build_object('id', tests.lid(p_name,'credit'))))
+$$;
+grant execute on function tests.assigned(text) to authenticated;
+select tests.add_unassigned('mig26', 2026, 800, '2027-01-10');
+select tests.add_unassigned('mig25', 2025, 800, '2026-01-10');
 update accounting.fiscal_years set switchover_confirmed = true where year = 2026;
+update accounting.fiscal_years set status = 'closed' where year = 2025;
 select tests.login('accountant'); set role authenticated;
-select tests.lives('移行伝票の訂正', $$select accounting.correct_entry(tests.fx('mig3'), 1, 0, gen_random_uuid(), '2027-09-15',
-  tests.pair('bank_1','cash',1))$$);
-select tests.throws('区分と一緒にほかの項目は変えられない', $$select accounting.update_entry(tests.fx('mig3'), 1, '2027-01-10',
-  tests.mig3('{}', '{"note":"x"}'))$$, '23514');
-select tests.throws('区分と一緒に日付は変えられない', $$select accounting.update_entry(tests.fx('mig3'), 1, '2027-01-11',
-  tests.mig3('{}', '{}'))$$, '23514');
+select tests.throws('未区分があると訂正できない', $$select accounting.correct_entry(tests.fx('mig26'), 1,
+  gen_random_uuid(), '2027-09-22', tests.pair('sales','cash',60))$$, '23514');
+select tests.eq('拒否された訂正は版を上げない', $$select tests.ver('mig26')$$, 1);
+select tests.lives('区分を付ける', $$select accounting.update_entry(tests.fx('mig26'), 1, '2027-01-10', tests.assigned('mig26'))$$);
+select tests.lives('区分を付ければ訂正できる', $$select accounting.correct_entry(tests.fx('mig26'), 2,
+  gen_random_uuid(), '2027-09-22', tests.pair('sales','cash',60))$$);
+select tests.lives('確定年度の未区分の伝票は訂正できる', $$select accounting.correct_entry(tests.fx('mig25'), 1,
+  gen_random_uuid(), '2027-09-22', tests.pair('sales','cash',60))$$);
 reset role;
-update accounting.fiscal_years set status = 'closed' where year = 2026;
+update accounting.fiscal_years set status = 'open' where year = 2025;
 select tests.login('accountant'); set role authenticated;
-select tests.throws('決算確定中は区分も付けられない', $$select accounting.update_entry(tests.fx('mig3'), 1, '2027-01-10',
-  tests.mig3('{}', '{}'))$$, '23514');
-reset role;
-update accounting.fiscal_years set status = 'open' where year = 2026;
-select tests.login('accountant'); set role authenticated;
-select tests.lives('締める', $$select accounting.close_month('2027-01-01')$$);
-select tests.throws('締め月は区分も付けられない', $$select accounting.update_entry(tests.fx('mig3'), 1, '2027-01-10',
-  tests.mig3('{}', '{}'))$$, '23514');
-select tests.lives('締め解除', $$select accounting.reopen_month('2027-01-01', '架空')$$);
-select tests.lives('訂正があっても未区分に区分を付けられる', $$select accounting.update_entry(tests.fx('mig3'), 1, '2027-01-10',
-  tests.mig3('{}', '{}'))$$);
-select tests.eq('版が上がり更新者が残る', $$select count(*) from accounting.journal_entries
-  where id = tests.fx('mig3') and version = 2 and updated_by = tests.uid('accountant')$$, 1);
-select tests.throws('付けた区分は変えられない', $$select accounting.update_entry(tests.fx('mig3'), 2, '2027-01-10',
-  tests.mig3('{}', '{"business_category":"common"}'))$$, '23514');
+select tests.throws('訂正のある伝票は区分の付与もできない', $$select accounting.update_entry(tests.fx('mig25'),
+  tests.ver('mig25'), '2026-01-10', tests.assigned('mig25'))$$, '23514');
 reset role;
 update accounting.fiscal_years set switchover_confirmed = false where year = 2026;
 
@@ -537,7 +552,7 @@ begin
     if not writer then
       foreach call in array array[
         $q$create_entry(gen_random_uuid(),'2027-09-01','[]')$q$,
-        $q$correct_entry(1,1,0,gen_random_uuid(),'2027-09-01','[]')$q$,
+        $q$correct_entry(1,1,gen_random_uuid(),'2027-09-01','[]')$q$,
         $q$update_entry(1,1,'2027-09-01','[]')$q$, $q$cancel_entry(1,1,'x')$q$,
         $q$register_settlement_entry(gen_random_uuid(),'2027-09-01','[]')$q$,
         $q$link_settlement(1,2,1)$q$, $q$unlink_settlement(1)$q$,

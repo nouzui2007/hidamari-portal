@@ -149,7 +149,7 @@ new_original() { # $1: 日付。sale_id を設定する
   as_accountant "$(entry '' "$1" cash bank_1)" 0 | sql -o /dev/null
   sale_id=$(sql -At -c "select id from accounting.journal_entries where entry_date = '$1'")
 }
-correct() { echo "select accounting.correct_entry($sale_id, 1, 0, gen_random_uuid(), '2027-08-25', tests.pair('bank_1','cash',100))"; }
+correct() { echo "select accounting.correct_entry($sale_id, 1, gen_random_uuid(), '2027-08-25', tests.pair('bank_1','cash',100))"; }
 corrections() { echo "(select count(*) from accounting.journal_entries where corrects_entry_id = $sale_id and status = 'active')"; }
 
 new_original 2027-08-21

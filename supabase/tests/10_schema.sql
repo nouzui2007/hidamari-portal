@@ -44,7 +44,7 @@ insert into allowed values
   ('accounting.create_fiscal_year(integer)'),
   ('accounting.list_account_names()'), ('accounting.list_activity_names()'),
   ('accounting.list_business_partner_names()'), ('accounting.list_user_names()'),
-  ('accounting.create_entry(uuid,date,jsonb)'), ('accounting.correct_entry(bigint,integer,integer,uuid,date,jsonb)'),
+  ('accounting.create_entry(uuid,date,jsonb)'), ('accounting.correct_entry(bigint,integer,uuid,date,jsonb)'),
   ('accounting.update_entry(bigint,integer,date,jsonb)'), ('accounting.cancel_entry(bigint,integer,text)'),
   ('accounting.register_settlement_entry(uuid,date,jsonb)'),
   ('accounting.link_settlement(bigint,bigint,bigint)'), ('accounting.unlink_settlement(bigint)'),

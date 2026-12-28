@@ -125,7 +125,7 @@ begin
     raise exception '訂正の発生日は元の伝票より前にできません' using errcode = '23514';
   end if;
   if tg_op = 'UPDATE' then
-    -- 訂正伝票がある伝票は版番号と更新者だけ変えられる(事業区分の付与のため)
+    -- 訂正伝票がある伝票は版番号と更新者だけ変えられる(訂正の操作で版を上げるため)
     if private.has_active_correction(old.id)
        and to_jsonb(new) - array['version', 'updated_by']
            is distinct from to_jsonb(old) - array['version', 'updated_by'] then
@@ -186,18 +186,11 @@ end $$;
 create trigger check_line before insert or update on accounting.journal_lines
   for each row execute function private.check_line();
 
--- 訂正伝票がある元の伝票の明細は、事業区分を「未区分」から付ける変更だけできる
+-- 訂正伝票がある元の伝票は、明細の追加・変更・削除もできない
 create function private.check_corrected() returns trigger
 language plpgsql set search_path = ''
 as $$
 begin
-  if tg_op = 'UPDATE' then
-    if to_jsonb(new) - 'business_category' = to_jsonb(old) - 'business_category'
-       and (old.business_category = 'unassigned'
-            or new.business_category = old.business_category) then
-      return new;
-    end if;
-  end if;
   if (tg_op <> 'INSERT' and private.has_active_correction(old.entry_id))
      or (tg_op <> 'DELETE' and private.has_active_correction(new.entry_id)) then
     raise exception '訂正伝票がある伝票は変更・取消できません' using errcode = '23514';
@@ -592,6 +585,23 @@ begin
   return v_id;
 end $$;
 
+-- 訂正の登録・変更・取消では、訂正元をたどってすべての版を上げる。
+-- 訂正の前に開いた画面からの操作を競合にする
+create function private.bump_originals(p_entry_id bigint) returns void
+language plpgsql set search_path = ''
+as $$
+begin
+  update accounting.journal_entries
+     set version = version + 1, updated_by = auth.uid()
+   where id in (
+     with recursive originals as (
+       select corrects_entry_id as id from accounting.journal_entries where id = p_entry_id
+       union
+       select e.corrects_entry_id from accounting.journal_entries e join originals o on e.id = o.id
+     )
+     select id from originals where id is not null);
+end $$;
+
 -- ---------------------------------------------------------------- 公開する関数: 伝票
 
 create function accounting.create_entry(p_key uuid, p_date date, p_lines jsonb) returns bigint
@@ -607,10 +617,9 @@ begin
 end $$;
 
 -- 訂正仕訳: 元の伝票を参照する新しい伝票。元の伝票は締めた月のままでよい
--- p_version は元の伝票の版番号、p_correction_count は画面が見た有効な訂正の件数
+-- p_version は元の伝票の版番号
 create function accounting.correct_entry(
-  p_original_id bigint, p_version integer, p_correction_count integer,
-  p_key uuid, p_date date, p_lines jsonb
+  p_original_id bigint, p_version integer, p_key uuid, p_date date, p_lines jsonb
 ) returns bigint
 language plpgsql security definer set search_path = ''
 as $$
@@ -620,6 +629,10 @@ declare
 begin
   perform private.require_role(array['accountant']);
   perform private.lock_books();
+  -- 再送は版の競合より先に判定する(登録で元の版が上がるため)
+  if exists (select 1 from accounting.journal_entries where idempotency_key = p_key) then
+    raise exception '同じ内容がすでに登録されています' using errcode = '23505';
+  end if;
   select * into v_original from accounting.journal_entries where id = p_original_id for update;
   if not found then
     raise exception '対象がありません' using errcode = 'P0002';
@@ -631,18 +644,21 @@ begin
     raise exception '取消した伝票は訂正できません' using errcode = '23514';
   end if;
   perform private.require_manual_editable(v_original.is_migrated);
-  v_id := private.insert_entry(p_key, p_date, 'manual', p_original_id);
-  -- 二重の打ち消しを防ぐ。二重送信は一意キーの検査が先に拒否する
-  if p_correction_count is distinct from (
-    select count(*) from accounting.journal_entries
-    where corrects_entry_id = p_original_id and status = 'active' and id <> v_id
-  ) then
-    raise exception 'ほかの訂正が先に登録されました。開き直してください' using errcode = 'PT409';
+  -- 未区分は訂正の前に解消する(訂正があると元は変更できない)。確定済みの年度は解消できないので除く
+  if exists (select 1 from accounting.fiscal_years f
+             where f.id = v_original.fiscal_year_id and f.status <> 'closed')
+     and exists (select 1 from accounting.journal_lines l
+                 join accounting.accounts a on a.id = l.account_id
+                 where l.entry_id = p_original_id and a.category in ('revenue', 'expense')
+                   and l.business_category = 'unassigned') then
+    raise exception '先に事業区分を付けてください' using errcode = '23514';
   end if;
+  v_id := private.insert_entry(p_key, p_date, 'manual', p_original_id);
   perform private.write_lines(v_id, p_lines, false,
     array(select account_id from accounting.journal_lines where entry_id = p_original_id),
     array(select activity_id from accounting.journal_lines
           where entry_id = p_original_id and activity_id is not null));
+  perform private.bump_originals(v_id);
   return v_id;
 end $$;
 
@@ -685,6 +701,7 @@ begin
      set entry_date = p_date, version = version + 1, updated_by = auth.uid()
    where id = p_entry_id;
   perform private.write_lines(p_entry_id, p_lines, false);
+  perform private.bump_originals(p_entry_id);
 end $$;
 
 create function accounting.cancel_entry(p_entry_id bigint, p_version integer, p_reason text)
@@ -706,6 +723,7 @@ begin
      set status = 'cancelled', cancel_reason = v_reason,
          version = version + 1, updated_by = auth.uid()
    where id = p_entry_id;
+  perform private.bump_originals(p_entry_id);
 end $$;
 
 -- ---------------------------------------------------------------- 公開する関数: 消込
@@ -927,7 +945,7 @@ revoke all on all functions in schema private from public, anon, service_role;
 
 grant execute on function
   accounting.create_entry(uuid, date, jsonb),
-  accounting.correct_entry(bigint, integer, integer, uuid, date, jsonb),
+  accounting.correct_entry(bigint, integer, uuid, date, jsonb),
   accounting.update_entry(bigint, integer, date, jsonb),
   accounting.cancel_entry(bigint, integer, text),
   accounting.register_settlement_entry(uuid, date, jsonb),
